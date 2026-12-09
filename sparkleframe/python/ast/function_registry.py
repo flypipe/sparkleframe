@@ -11,8 +11,8 @@ Every ``pyspark.sql.functions`` entry the engine supports is a :class:`FunctionS
   Spark's ``NullIntolerant`` expressions behave. ``lazy`` specs instead receive ``(node, row, ctx)``
   and evaluate their own children (``coalesce`` short-circuits; lambdas run per element).
 - ``kind`` marks the non-scalar functions the DataFrame layer drives: ``"aggregate"`` (with an
-  ``aggregate(rows_of_arg_values, node)`` routine), ``"window"`` (ranking functions) and
-  ``"generator"`` (``explode``).
+  ``aggregate(rows_of_arg_values, node)`` routine, also run over window frames), ``"window"``
+  (ranking functions), ``"offset"`` (``lag``) and ``"generator"`` (``explode``).
 """
 
 from __future__ import annotations
@@ -48,7 +48,9 @@ from sparkleframe.python.column_helpers import (
     cast_value,
     compare_values,
     java_float_string,
+    micros_to_timestamp,
     spark_order,
+    timestamp_to_micros,
     to_decimal,
     to_spark_string,
     _Overflow,
@@ -544,6 +546,22 @@ def _eval_floor(values: list, node: FunctionCall, ctx: Any) -> Any:
 register("floor", FunctionSpec(_resolve_floor, _eval_floor))
 
 
+def _eval_ceil(values: list, node: FunctionCall, ctx: Any) -> Any:
+    value = values[0]
+    if isinstance(node.data_type, DecimalType):
+        return Decimal(math.ceil(value))
+    if isinstance(value, float) and math.isnan(value):
+        return 0  # Spark: ceil(NaN) is 0
+    low, high = _INTEGRAL_RANGE[LongType]
+    if isinstance(value, float) and math.isinf(value):
+        return high if value > 0 else low
+    # Spark casts the double result to long, which saturates at the long range ends.
+    return min(max(math.ceil(value), low), high)
+
+
+register("ceil", FunctionSpec(_resolve_floor, _eval_ceil))
+
+
 def _resolve_round(node: FunctionCall, rctx: Any) -> Any:
     _require_numeric(node, 0)
     dtype = _arg_type(node, 0)
@@ -589,6 +607,30 @@ register(
 
 
 # --- dates -------------------------------------------------------------------
+
+
+def _resolve_unix_micros(node: FunctionCall, rctx: Any) -> Any:
+    dtype = _arg_type(node, 0)
+    if isinstance(dtype, NullType):
+        cast_child(node, 0, TimestampType())
+    elif not isinstance(dtype, TimestampType):
+        raise mismatch(node.name, 0, '"TIMESTAMP"', dtype)
+    return LongType()
+
+
+register("unix_micros", FunctionSpec(_resolve_unix_micros, lambda v, n, c: timestamp_to_micros(v[0])))
+
+
+def _resolve_timestamp_micros(node: FunctionCall, rctx: Any) -> Any:
+    dtype = _arg_type(node, 0)
+    if isinstance(dtype, (NullType, *_INTEGRAL)):
+        cast_child(node, 0, LongType())
+    else:
+        raise mismatch(node.name, 0, '"INTEGRAL"', dtype)
+    return TimestampType()
+
+
+register("timestamp_micros", FunctionSpec(_resolve_timestamp_micros, lambda v, n, c: micros_to_timestamp(v[0])))
 
 
 register("current_date", FunctionSpec(_fixed(DateType()), lambda v, n, c: c.now.date(), null_propagating=False))
@@ -1036,6 +1078,36 @@ def _eval_array_max(values: list, node: FunctionCall, ctx: Any) -> Any:
 register("array_max", FunctionSpec(lambda n, r: _require_array(n).elementType, _eval_array_max))
 
 
+def _eval_array_min(values: list, node: FunctionCall, ctx: Any) -> Any:
+    present = [v for v in values[0] if v is not None]
+    if not present:
+        return None
+    best = present[0]
+    for value in present[1:]:
+        if spark_order(value, best, node.data_type) < 0:
+            best = value
+    return best
+
+
+register("array_min", FunctionSpec(lambda n, r: _require_array(n).elementType, _eval_array_min))
+
+
+def _resolve_flatten(node: FunctionCall, rctx: Any) -> Any:
+    dtype = _arg_type(node, 0)
+    if not isinstance(dtype, ArrayType) or not isinstance(dtype.elementType, ArrayType):
+        raise mismatch(node.name, 0, '"ARRAY" of "ARRAY"', dtype)
+    return dtype.elementType
+
+
+def _eval_flatten(values: list, node: FunctionCall, ctx: Any) -> Any:
+    if any(inner is None for inner in values[0]):
+        return None  # Spark: a null inner array makes the result null
+    return [item for inner in values[0] for item in inner]
+
+
+register("flatten", FunctionSpec(_resolve_flatten, _eval_flatten))
+
+
 def _resolve_explode(node: FunctionCall, rctx: Any) -> Any:
     dtype = _arg_type(node, 0)
     if isinstance(dtype, ArrayType):
@@ -1100,6 +1172,45 @@ def _eval_higher_order(node: FunctionCall, row: Any, ctx: Any) -> Any:
 
 register("transform", FunctionSpec(_resolve_higher_order, _eval_higher_order, lazy=True))
 register("filter", FunctionSpec(_resolve_higher_order, _eval_higher_order, lazy=True))
+
+
+def _resolve_aggregate(node: FunctionCall, rctx: Any) -> Any:
+    """``aggregate(array, zero, merge[, finish])``: ``merge(acc, x)`` must return the zero's type exactly."""
+    array_type = _require_array(node)
+    zero_type = _arg_type(node, 1)
+    acc, element = LambdaVariable("acc"), LambdaVariable("x")
+    acc.data_type, element.data_type = zero_type, array_type.elementType
+    merge = rctx.analyze_lambda(node.children[2], [acc, element])
+    if merge.data_type.simpleString() != zero_type.simpleString():
+        raise mismatch(node.name, 2, f'"{zero_type.simpleString().upper()}"', merge.data_type)
+    node.children[2] = merge
+    node.options["merge_slots"] = [acc.slot, element.slot]
+    if len(node.children) == 3:
+        return zero_type
+    final = LambdaVariable("acc")
+    final.data_type = zero_type
+    finish = rctx.analyze_lambda(node.children[3], [final])
+    node.children[3] = finish
+    node.options["finish_slot"] = final.slot
+    return finish.data_type
+
+
+def _eval_aggregate(node: FunctionCall, row: Any, ctx: Any) -> Any:
+    array = ctx.eval(node.children[0], row)
+    if array is None:
+        return None
+    acc = ctx.eval(node.children[1], row)
+    acc_slot, element_slot = node.options["merge_slots"]
+    for element in array:
+        ctx.lambda_values[acc_slot], ctx.lambda_values[element_slot] = acc, element
+        acc = ctx.eval(node.children[2], row)
+    if len(node.children) == 3:
+        return acc
+    ctx.lambda_values[node.options["finish_slot"]] = acc
+    return ctx.eval(node.children[3], row)
+
+
+register("aggregate", FunctionSpec(_resolve_aggregate, _eval_aggregate, lazy=True))
 
 
 # --- membership --------------------------------------------------------------
@@ -1474,6 +1585,13 @@ def _agg_first(rows: List[tuple], node: FunctionCall) -> Any:
 register("first", FunctionSpec(_same_as_first, kind="aggregate", aggregate=_agg_first))
 
 
+def _agg_last(rows: List[tuple], node: FunctionCall) -> Any:
+    return _agg_first(rows[::-1], node)
+
+
+register("last", FunctionSpec(_same_as_first, kind="aggregate", aggregate=_agg_last))
+
+
 def _resolve_collect(node: FunctionCall, rctx: Any) -> Any:
     return ArrayType(_arg_type(node, 0), False)
 
@@ -1505,3 +1623,16 @@ register("collect_set", FunctionSpec(_resolve_collect, kind="aggregate", aggrega
 register("row_number", FunctionSpec(_fixed(IntegerType()), kind="window"))
 register("rank", FunctionSpec(_fixed(IntegerType()), kind="window"))
 register("dense_rank", FunctionSpec(_fixed(IntegerType()), kind="window"))
+
+
+# --- window offset functions -------------------------------------------------------
+
+
+def _resolve_lag(node: FunctionCall, rctx: Any) -> Any:
+    """``lag(col, offset, default)``: the column's type; the default is cast to it, strictly, as in Spark."""
+    dtype = _arg_type(node, 0)
+    cast_child(node, 1, dtype)
+    return dtype
+
+
+register("lag", FunctionSpec(_resolve_lag, kind="offset"))

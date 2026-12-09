@@ -224,7 +224,7 @@ class Column:
         return self._expr
 
     def over(self, window: Any) -> "Column":
-        return Column(WindowExpression(self._expr, window._partition_exprs(), window._order_exprs()))
+        return Column(WindowExpression(self._expr, window._partition_exprs(), window._order_exprs(), window._frame))
 
     def __repr__(self) -> str:
         return f"Column({self._expr!r})"

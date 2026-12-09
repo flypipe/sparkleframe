@@ -38,6 +38,8 @@ from sparkleframe.python.dataframe_helpers import (
     normalize_rows,
     output_name,
     parse_sql_predicate,
+    pivot_column_name,
+    pivot_value_list,
     rows_as_dicts,
     sort_rows,
     tabular_input,
@@ -141,7 +143,9 @@ class DataFrame(BaseDataFrame):
         raise TypeError(f"[NOT_COLUMN_OR_INT_OR_LIST_OR_STR_OR_TUPLE] Unexpected key {item!r}.")
 
     def __getattr__(self, item: str) -> Column:
-        if item.startswith("_"):
+        # Only reached for names that aren't attributes; a column named ``_x`` resolves like any other, as in
+        # PySpark. Dunders, and anything asked before ``_schema`` is set (copy, pickle), are not columns.
+        if item.startswith("__") or "_schema" not in self.__dict__:
             raise AttributeError(item)
         if item not in self.columns:
             raise AttributeError(f"'DataFrame' object has no attribute '{item}'")
@@ -652,28 +656,62 @@ class DataFrame(BaseDataFrame):
         if not group_items and not groups:
             groups[()] = []
 
-        aggregates = [
-            node
-            for expr in agg_resolved
-            for node in find_nodes(expr, lambda n: isinstance(n, FunctionCall) and lookup(n.name).kind == "aggregate")
-        ]
         fields = [StructField(output_name(item), r.data_type) for item, r in zip(group_items, group_resolved)]
         fields += [StructField(output_name(item), r.data_type) for item, r in zip(agg_items, agg_resolved)]
-        plan_sets = [
-            self._plan_sets[r.index] if isinstance(r, AttributeReference) else frozenset() for r in group_resolved
-        ] + [frozenset()] * len(agg_resolved)
+        plan_sets = self._group_plan_sets(group_resolved) + [frozenset()] * len(agg_resolved)
 
         out_rows = []
         empty_row = (None,) * len(self._schema.fields)
         for rows in groups.values():
             representative = rows[0] if rows else empty_row
-            for node in aggregates:
-                arg_rows = [tuple(eval_row(arg, row, ctx) for arg in node.children) for row in rows]
-                ctx.agg_values[id(node)] = lookup(node.name).aggregate(arg_rows, node)
             values = [eval_row(g, representative, ctx) for g in group_resolved]
-            values += [eval_row(a, representative, ctx) for a in agg_resolved]
+            values += _aggregate_values(agg_resolved, rows, representative, ctx)
             out_rows.append(tuple(values))
         return self._derive(out_rows, fields, plan_sets)
+
+    def _pivot_aggregate(
+        self,
+        group_cols: List[Union[str, Column]],
+        pivot_col: Union[str, Column],
+        pivot_values: Optional[List[Any]],
+        exprs: List[Column],
+    ) -> "DataFrame":
+        """``groupBy(...).pivot(col).agg(...)``: per group, each aggregate over the group's rows of each pivot value,
+        one column per (value, aggregate), null where the group has no row of the value."""
+        group_items = [_column_ref(c) for c in group_cols]
+        agg_items = [c._expr if isinstance(c, Column) else _column_ref(c) for c in exprs]
+        group_resolved = [self._resolve(g) for g in group_items]
+        pivot_resolved = self._resolve(_column_ref(pivot_col))
+        agg_resolved = [self._resolve(a) for a in agg_items]
+        ctx = EvalContext()
+        pivot_of = [eval_row(pivot_resolved, row, ctx) for row in self._rows]
+        values = pivot_value_list(pivot_of, pivot_resolved.data_type, pivot_values)
+
+        groups: Dict[tuple, Dict[tuple, List[tuple]]] = {}
+        for row, value in zip(self._rows, pivot_of):
+            key = group_key([eval_row(g, row, ctx) for g in group_resolved])
+            groups.setdefault(key, {}).setdefault(group_key([value]), []).append(row)
+
+        fields = [StructField(output_name(item), r.data_type) for item, r in zip(group_items, group_resolved)]
+        fields += [
+            StructField(pivot_column_name(value, pivot_resolved.data_type, item, len(agg_items)), r.data_type)
+            for value in values
+            for item, r in zip(agg_items, agg_resolved)
+        ]
+        plan_sets = self._group_plan_sets(group_resolved) + [frozenset()] * (len(fields) - len(group_resolved))
+
+        out_rows = []
+        for by_value in groups.values():
+            representative = next(iter(by_value.values()))[0]
+            out = [eval_row(g, representative, ctx) for g in group_resolved]
+            for value in values:
+                rows = by_value.get(group_key([value]), [])
+                out += _aggregate_values(agg_resolved, rows, rows[0], ctx) if rows else [None] * len(agg_resolved)
+            out_rows.append(tuple(out))
+        return self._derive(out_rows, fields, plan_sets)
+
+    def _group_plan_sets(self, group_resolved: List[Expression]) -> List[frozenset]:
+        return [self._plan_sets[r.index] if isinstance(r, AttributeReference) else frozenset() for r in group_resolved]
 
     # --- ordering ---------------------------------------------------------------------------------
     def orderBy(self, *cols: Any, ascending: Union[bool, List[bool], None] = None) -> "DataFrame":
@@ -732,6 +770,18 @@ class DataFrame(BaseDataFrame):
 
     persist = cache
 
+    def repartition(self, numPartitions: Union[int, str, Column], *cols: Union[str, Column]) -> "DataFrame":
+        """A single local plan has no partitions, so the frame is returned unchanged; the arguments are still
+        checked, as Spark checks them."""
+        if isinstance(numPartitions, int) and not isinstance(numPartitions, bool):
+            if numPartitions <= 0:
+                raise ValueError(f"Number of partitions ({numPartitions}) must be positive.")
+        else:
+            cols = (numPartitions, *cols)
+        for col in cols:
+            self._resolve(_column_ref(col))
+        return self
+
     def show(self, n: int = 20, truncate: bool = True, vertical: bool = False) -> None:
         import pandas as pd
 
@@ -784,6 +834,17 @@ class _Generated:
 
 
 _GENERATED = _Generated()
+
+
+def _aggregate_values(
+    agg_resolved: List[Expression], rows: List[tuple], representative: tuple, ctx: EvalContext
+) -> List[Any]:
+    """The aggregate expressions' values over ``rows``; non-aggregate parts read ``representative``."""
+    for expr in agg_resolved:
+        for node in find_nodes(expr, lambda n: isinstance(n, FunctionCall) and lookup(n.name).kind == "aggregate"):
+            arg_rows = [tuple(eval_row(arg, row, ctx) for arg in node.children) for row in rows]
+            ctx.agg_values[id(node)] = lookup(node.name).aggregate(arg_rows, node)
+    return [eval_row(a, representative, ctx) for a in agg_resolved]
 
 
 def _aggregates_in(expr: Expression) -> bool:

@@ -53,4 +53,6 @@ inputs) in `sparkleframe/tests/parity/`.
 
 ## Out of scope (missing in both engines)
 
-- Aggregates over a window (`F.sum(...).over(w)`) and applying frame bounds.
+- `rangeBetween` frames with value offsets. Aggregates over the default frame and over `rowsBetween` frames
+  are in the Python engine (see `docs/known_gaps.md` "APIs only in the Python engine: window frames, lag,
+  pivot and more").

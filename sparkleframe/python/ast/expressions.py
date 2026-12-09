@@ -209,13 +209,24 @@ class SortOrder(Expression):
 
 
 class WindowExpression(Expression):
-    """``function.over(window)``: a ranking function evaluated over partitioned, ordered rows."""
+    """``function.over(window)``: a ranking, offset or aggregate function evaluated over partitioned, ordered rows.
 
-    def __init__(self, function: Expression, partition_by: List[Expression], order_by: List[SortOrder]) -> None:
+    ``frame`` is the spec's ``("rows" | "range", start, end)``, or ``None`` when the spec sets none; the analyzer
+    replaces ``None`` with Spark's default frame for aggregates.
+    """
+
+    def __init__(
+        self,
+        function: Expression,
+        partition_by: List[Expression],
+        order_by: List[SortOrder],
+        frame: Optional[Tuple[str, int, int]] = None,
+    ) -> None:
         super().__init__([function, *partition_by, *order_by])
         self.function = function
         self.partition_by = list(partition_by)
         self.order_by = list(order_by)
+        self.frame = frame
 
     def __repr__(self) -> str:
         return f"WindowExpression({self.function!r}, partition_by={self.partition_by!r}, order_by={self.order_by!r})"

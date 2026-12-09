@@ -1,12 +1,13 @@
 """``GroupedData`` for the pure-Python engine — produced by ``DataFrame.groupBy``.
 
 The grouping keys and aggregate expressions are handed to the DataFrame layer, which groups the
-rows and evaluates each aggregate per group (see ``DataFrame._aggregate``).
+rows and evaluates each aggregate per group (see ``DataFrame._aggregate``), or per group and pivot
+value after ``pivot`` (see ``DataFrame._pivot_aggregate``).
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Dict, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import sparkleframe.python.functions as F
 from sparkleframe.python.column import Column
@@ -18,15 +19,30 @@ _DICT_AGGREGATES = {"count": F.count, "sum": F.sum, "avg": F.avg, "mean": F.avg,
 
 
 class GroupedData:
-    def __init__(self, df: "DataFrame", group_cols: list[Union[str, Column]]) -> None:
+    def __init__(
+        self,
+        df: "DataFrame",
+        group_cols: list[Union[str, Column]],
+        pivot: Optional[Tuple[Union[str, Column], Optional[List[Any]]]] = None,
+    ) -> None:
         self.df = df
         self.group_cols = group_cols
+        self._pivot = pivot
+
+    def pivot(self, pivot_col: Union[str, Column], values: Optional[List[Any]] = None) -> "GroupedData":
+        """Turn each value of ``pivot_col`` (``values``, or its distinct values) into columns of the aggregates."""
+        if self._pivot is not None:
+            raise TypeError("Repeated pivots are not supported.")
+        return GroupedData(self.df, self.group_cols, (pivot_col, values))
 
     def agg(self, *exprs: Union[Column, Dict[str, str]]) -> "DataFrame":
         if len(exprs) == 1 and isinstance(exprs[0], dict):
             exprs = tuple(
                 _DICT_AGGREGATES[func](column).alias(f"{func}({column})") for column, func in exprs[0].items()
             )
+        if self._pivot is not None:
+            pivot_col, values = self._pivot
+            return self.df._pivot_aggregate(self.group_cols, pivot_col, values, list(exprs))
         return self.df._aggregate(self.group_cols, list(exprs))
 
     def count(self) -> "DataFrame":
