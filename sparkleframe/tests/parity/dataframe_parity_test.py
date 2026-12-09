@@ -1933,3 +1933,101 @@ def test_union_column_count_mismatch_raises(engine, spark, method):
             getattr(spark.createDataFrame(*left), method)(spark.createDataFrame(*right)).collect()
         with pytest.raises(Exception):
             engine.to_records(getattr(engine.build_df(*left), method)(engine.build_df(*right)))
+
+
+# ----------------------------------------------------------------------------- #
+# pivot / repartition / underscore attributes
+# ----------------------------------------------------------------------------- #
+
+_PIVOT_SCHEMA = _schema(("g", _STR), ("k", _STR), ("v", _LONG))
+_PIVOT_ROWS = [("a", "x", 1), ("a", "y", 2), ("a", None, 3), ("b", "x", 4), ("b", "x", 5), (None, "y", 6)]
+
+
+@pytest.mark.feature("dataframe.pivot.distinct_values")
+def test_pivot_distinct_values_against_spark(engine, spark):
+    """Pivot columns are the distinct values sorted ascending, null first (named ``null``); missing cells are null."""
+    F = engine.functions
+    actual = engine.build_df(_PIVOT_ROWS, _PIVOT_SCHEMA).groupBy("g").pivot("k").agg(F.first("v"))
+    expected = spark.createDataFrame(_PIVOT_ROWS, _PIVOT_SCHEMA).groupBy("g").pivot("k").agg(SF.first("v"))
+    assert_matches_spark(actual, expected, engine)
+
+
+@pytest.mark.feature("dataframe.pivot.given_values")
+def test_pivot_given_values_against_spark(engine, spark):
+    """Given values come out in the given order; a value absent from the data gives an all-null column."""
+    F = engine.functions
+    actual = engine.build_df(_PIVOT_ROWS, _PIVOT_SCHEMA).groupBy("g").pivot("k", ["y", "x", "z"]).agg(F.sum("v"))
+    expected = (
+        spark.createDataFrame(_PIVOT_ROWS, _PIVOT_SCHEMA).groupBy("g").pivot("k", ["y", "x", "z"]).agg(SF.sum("v"))
+    )
+    assert_matches_spark(actual, expected, engine)
+
+
+@pytest.mark.feature("dataframe.pivot.multiple_aggregates")
+def test_pivot_multiple_aggregates_against_spark(engine, spark):
+    """Several aggregates name each column ``<value>_<aggregate name>``; a missing value is null even for count."""
+    F = engine.functions
+    actual = (
+        engine.build_df(_PIVOT_ROWS, _PIVOT_SCHEMA)
+        .groupBy("g")
+        .pivot("k", ["x", "y"])
+        .agg(F.count("v").alias("n"), F.max("v").alias("top"))
+    )
+    expected = (
+        spark.createDataFrame(_PIVOT_ROWS, _PIVOT_SCHEMA)
+        .groupBy("g")
+        .pivot("k", ["x", "y"])
+        .agg(SF.count("v").alias("n"), SF.max("v").alias("top"))
+    )
+    assert_matches_spark(actual, expected, engine)
+
+
+@pytest.mark.feature("dataframe.pivot.malformed_raises")
+def test_pivot_malformed_raises(engine, spark):
+    """A missing pivot column, or a given value that can't be cast to the pivot column type, is an error."""
+    F = engine.functions
+    with pytest.raises(Exception, match="UNRESOLVED_COLUMN"):
+        spark.createDataFrame(_PIVOT_ROWS, _PIVOT_SCHEMA).groupBy("g").pivot("nope").agg(SF.first("v")).collect()
+    with pytest.raises(Exception):
+        engine.to_records(engine.build_df(_PIVOT_ROWS, _PIVOT_SCHEMA).groupBy("g").pivot("nope").agg(F.first("v")))
+
+    with pytest.raises(Exception, match="CAST_INVALID_INPUT"):
+        spark.createDataFrame(_PIVOT_ROWS, _PIVOT_SCHEMA).groupBy("k").pivot("v", ["x"]).agg(SF.first("g")).collect()
+    with pytest.raises(Exception):
+        engine.to_records(engine.build_df(_PIVOT_ROWS, _PIVOT_SCHEMA).groupBy("k").pivot("v", ["x"]).agg(F.first("g")))
+
+
+@pytest.mark.feature("dataframe.repartition")
+def test_repartition_against_spark(engine, spark):
+    """Repartitioning changes no rows; the columns must still resolve and the count must be positive."""
+    F = engine.functions
+    actual = engine.build_df(_PIVOT_ROWS, _PIVOT_SCHEMA).repartition(3).repartition(2, "g", F.col("k"))
+    expected = spark.createDataFrame(_PIVOT_ROWS, _PIVOT_SCHEMA).repartition(3).repartition(2, "g", SF.col("k"))
+    assert_matches_spark(actual, expected, engine)
+
+    with pytest.raises(Exception, match="UNRESOLVED_COLUMN"):
+        spark.createDataFrame(_PIVOT_ROWS, _PIVOT_SCHEMA).repartition(2, "nope").collect()
+    with pytest.raises(Exception):
+        engine.to_records(engine.build_df(_PIVOT_ROWS, _PIVOT_SCHEMA).repartition(2, "nope"))
+
+    with pytest.raises(Exception, match="must be positive"):
+        spark.createDataFrame(_PIVOT_ROWS, _PIVOT_SCHEMA).repartition(0).collect()
+    with pytest.raises(Exception, match="must be positive"):
+        engine.to_records(engine.build_df(_PIVOT_ROWS, _PIVOT_SCHEMA).repartition(0))
+
+
+@pytest.mark.feature("dataframe.getattr.underscore_column")
+def test_underscore_column_attribute_against_spark(engine, spark):
+    """``df._name`` resolves a column whose name starts with an underscore; a missing one is an AttributeError."""
+    schema = _schema(("_id", _LONG), ("v", _LONG))
+    rows = [(1, 10), (2, 20)]
+    sparkle_df = engine.build_df(rows, schema)
+    spark_df = spark.createDataFrame(rows, schema)
+    actual = sparkle_df.select((sparkle_df._id + 1).alias("r"))
+    expected = spark_df.select((spark_df._id + 1).alias("r"))
+    assert_matches_spark(actual, expected, engine)
+
+    with pytest.raises(AttributeError):
+        spark_df._missing
+    with pytest.raises(AttributeError):
+        sparkle_df._missing

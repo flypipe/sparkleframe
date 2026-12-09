@@ -1,9 +1,10 @@
 """``Window`` / ``WindowSpec`` for the pure-Python engine.
 
-A spec only records the partition and order expressions; ``Column.over(spec)`` turns a ranking
-function into a :class:`~sparkleframe.python.ast.expressions.WindowExpression`, which the
-DataFrame layer evaluates over the partitioned, ordered rows. Frame bounds are recorded for API
-compatibility; ranking functions ignore them, as Spark does.
+A spec records the partition and order expressions and the frame; ``Column.over(spec)`` turns a
+ranking, offset or aggregate function into a
+:class:`~sparkleframe.python.ast.expressions.WindowExpression`, which the DataFrame layer evaluates
+over the partitioned, ordered rows. Aggregates run over the frame (Spark's default when none is
+set); ranking and offset functions reject a frame other than the one they run over, as Spark does.
 """
 
 from __future__ import annotations

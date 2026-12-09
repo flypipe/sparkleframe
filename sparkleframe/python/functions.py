@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Optional, Union
 
+from sparkleframe.python._errors import not_implemented_yet
 from sparkleframe.python.ast.expressions import (
     AttributeReference,
     BinaryExpression,
@@ -91,6 +92,12 @@ def abs(col_name: ColumnOrName) -> Column:
 
 def floor(col_name: ColumnOrName) -> Column:
     return _fn("floor", col_name)
+
+
+def ceil(col_name: ColumnOrName, scale: Optional[Any] = None) -> Column:
+    if scale is not None:
+        not_implemented_yet("functions.ceil with a scale")
+    return _fn("ceil", col_name)
 
 
 def round(col_name: ColumnOrName, scale: int = 0) -> Column:
@@ -216,6 +223,14 @@ def months_between(date1: ColumnOrName, date2: ColumnOrName, roundOff: bool = Tr
     return _fn("months_between", date1, date2, roundOff=_literal_value(roundOff))
 
 
+def unix_micros(col_name: ColumnOrName) -> Column:
+    return _fn("unix_micros", col_name)
+
+
+def timestamp_micros(col_name: ColumnOrName) -> Column:
+    return _fn("timestamp_micros", col_name)
+
+
 def date_format(date: ColumnOrName, format: str) -> Column:
     return _fn("date_format", date, format=_literal_value(format))
 
@@ -295,6 +310,14 @@ def array_max(col_name: ColumnOrName) -> Column:
     return _fn("array_max", col_name)
 
 
+def array_min(col_name: ColumnOrName) -> Column:
+    return _fn("array_min", col_name)
+
+
+def flatten(col_name: ColumnOrName) -> Column:
+    return _fn("flatten", col_name)
+
+
 def explode(col_name: ColumnOrName) -> Column:
     return _fn("explode", col_name)
 
@@ -305,6 +328,16 @@ def transform(col_name: ColumnOrName, f: Callable[..., Any]) -> Column:
 
 def filter(col_name: ColumnOrName, f: Callable[..., Any]) -> Column:
     return Column(FunctionCall("filter", [_column_ref(col_name), LambdaFunction(f)]))
+
+
+def aggregate(
+    col_name: ColumnOrName,
+    initialValue: ColumnOrName,
+    merge: Callable[[Column, Column], Column],
+    finish: Optional[Callable[[Column], Column]] = None,
+) -> Column:
+    lambdas = [LambdaFunction(merge)] + ([LambdaFunction(finish)] if finish is not None else [])
+    return Column(FunctionCall("aggregate", [_column_ref(col_name), _column_ref(initialValue), *lambdas]))
 
 
 # --- JSON ----------------------------------------------------------------------------
@@ -350,6 +383,10 @@ def first(col_name: ColumnOrName, ignorenulls: bool = False) -> Column:
     return _fn("first", col_name, ignorenulls=_literal_value(ignorenulls))
 
 
+def last(col_name: ColumnOrName, ignorenulls: bool = False) -> Column:
+    return _fn("last", col_name, ignorenulls=_literal_value(ignorenulls))
+
+
 def collect_list(col_name: ColumnOrName) -> Column:
     return _fn("collect_list", col_name)
 
@@ -369,6 +406,12 @@ def rank() -> Column:
 
 def dense_rank() -> Column:
     return _fn("dense_rank")
+
+
+# --- Window offsets --------------------------------------------------------------------
+def lag(col_name: ColumnOrName, offset: int = 1, default: Optional[Any] = None) -> Column:
+    """The value ``offset`` rows before the current row in its window partition, else ``default``."""
+    return Column(FunctionCall("lag", [_column_ref(col_name), lit(default)._expr], {"offset": _literal_value(offset)}))
 
 
 # --- Sort orders -------------------------------------------------------------------------

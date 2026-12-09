@@ -125,6 +125,23 @@ POLARS_NOT_SUPPORTED = {
     "functions.get_json_object.wildcard",
     "functions.lit.list",
     "functions.to_timestamp.pattern_letters",
+    # Not implemented in Polars; in the Python engine only — see docs/known_gaps.md
+    # "APIs only in the Python engine: window frames, lag, pivot and more".
+    "dataframe.pivot.distinct_values",
+    "dataframe.pivot.given_values",
+    "dataframe.pivot.multiple_aggregates",
+    "dataframe.repartition",
+    "functions.aggregate",
+    "functions.array_min",
+    "functions.ceil",
+    "functions.flatten",
+    "functions.last.ignorenulls",
+    "functions.timestamp_micros",
+    "functions.unix_micros",
+    "window.aggregate.default_frame",
+    "window.aggregate.last_struct_as_of_lookup",
+    "window.aggregate.rows_frame",
+    "window.lag",
 }
 
 # Python engine — gated behaviors awaiting the build → analyze → evaluate engine

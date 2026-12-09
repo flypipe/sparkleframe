@@ -3039,3 +3039,174 @@ def test_trunc_unsupported_format_null_against_spark(engine, spark, fmt):
     actual = engine.build_df(rows, schema).select(F.trunc("d", fmt).alias("r"))
     expected = spark.createDataFrame(rows, schema).select(SF.trunc("d", fmt).alias("r"))
     assert_matches_spark(actual, expected, engine)
+
+
+# ============================================================================ #
+# ceil, unix_micros, timestamp_micros, array_min, flatten, last, aggregate
+# ============================================================================ #
+
+
+@pytest.mark.feature("functions.last.ignorenulls")
+def test_last_groupby_against_spark(engine, spark):
+    """``last`` with ``ignorenulls`` as a grouped aggregate; one non-null per group keeps it deterministic."""
+    F = engine.functions
+    schema = _schema(("g", _STR), ("v", _LONG))
+    rows = [("a", None), ("a", 3), ("a", None), ("b", None), (None, 7)]
+    actual = engine.build_df(rows, schema).groupBy("g").agg(F.last("v", ignorenulls=True).alias("l"))
+    expected = spark.createDataFrame(rows, schema).groupBy("g").agg(SF.last("v", ignorenulls=True).alias("l"))
+    assert_matches_spark(actual, expected, engine)
+
+    # Malformed: a column that does not exist.
+    with pytest.raises(Exception, match="UNRESOLVED_COLUMN"):
+        spark.createDataFrame(rows, schema).groupBy("g").agg(SF.last("nope")).collect()
+    with pytest.raises(Exception):
+        engine.to_records(engine.build_df(rows, schema).groupBy("g").agg(F.last("nope")))
+
+
+@pytest.mark.feature("functions.unix_micros")
+def test_unix_micros_against_spark(engine, spark):
+    F = engine.functions
+    schema = _schema(("ts", _TS))
+    rows = [(datetime(2024, 1, 2, 3, 4, 5, 678901),), (datetime(1969, 12, 31, 23, 59, 59, 999999),), (None,)]
+    actual = engine.build_df(rows, schema).select(F.unix_micros("ts").alias("r"))
+    expected = spark.createDataFrame(rows, schema).select(SF.unix_micros("ts").alias("r"))
+    assert_matches_spark(actual, expected, engine)
+
+    # Malformed: Spark requires a timestamp; a string, date or number is an analysis error (no implicit cast).
+    for bad in ["2024-01-01 00:00:00", date(2024, 1, 1), 5]:
+        with pytest.raises(Exception, match="DATATYPE_MISMATCH"):
+            spark.createDataFrame(rows, schema).select(SF.unix_micros(SF.lit(bad))).collect()
+        with pytest.raises(Exception, match="DATATYPE_MISMATCH"):
+            engine.to_records(engine.build_df(rows, schema).select(F.unix_micros(F.lit(bad))))
+
+
+@pytest.mark.feature("functions.timestamp_micros")
+def test_timestamp_micros_against_spark(engine, spark):
+    F = engine.functions
+    schema = _schema(("micros", _LONG), ("small", _INT))
+    rows = [(1704164645678901, 5), (-1, -5), (0, None), (None, 0)]
+    actual = engine.build_df(rows, schema).select(
+        F.timestamp_micros("micros").alias("r"), F.timestamp_micros("small").alias("s")
+    )
+    expected = spark.createDataFrame(rows, schema).select(
+        SF.timestamp_micros("micros").alias("r"), SF.timestamp_micros("small").alias("s")
+    )
+    assert_matches_spark(actual, expected, engine)
+
+    # Malformed: Spark requires an integral number; a string or a double is an analysis error.
+    for bad in ["5", 5.5]:
+        with pytest.raises(Exception, match="DATATYPE_MISMATCH"):
+            spark.createDataFrame(rows, schema).select(SF.timestamp_micros(SF.lit(bad))).collect()
+        with pytest.raises(Exception, match="DATATYPE_MISMATCH"):
+            engine.to_records(engine.build_df(rows, schema).select(F.timestamp_micros(F.lit(bad))))
+
+
+@pytest.mark.feature("functions.ceil")
+def test_ceil_against_spark(engine, spark):
+    F = engine.functions
+    schema = _schema(("d", _DOUBLE), ("m", SparkDecimalType(5, 2)), ("i", _INT), ("s", _STR))
+    rows = [
+        (1.2, Decimal("1.25"), 3, "2.1"),
+        (-1.5, Decimal("-1.25"), -3, "-0.5"),
+        (float("nan"), Decimal("0.00"), 0, None),
+        (float("inf"), None, None, "7"),
+        (1e30, Decimal("999.99"), None, None),
+        (None, None, None, None),
+    ]
+    actual = engine.build_df(rows, schema).select(
+        F.ceil("d").alias("d"), F.ceil("m").alias("m"), F.ceil("i").alias("i"), F.ceil("s").alias("s")
+    )
+    expected = spark.createDataFrame(rows, schema).select(
+        SF.ceil("d").alias("d"), SF.ceil("m").alias("m"), SF.ceil("i").alias("i"), SF.ceil("s").alias("s")
+    )
+    assert_matches_spark(actual, expected, engine)
+
+    # Malformed: a string that isn't a number fails the ANSI cast to double.
+    bad_rows = [("x",)]
+    bad_schema = _schema(("s", _STR))
+    with pytest.raises(Exception, match="CAST_INVALID_INPUT"):
+        spark.createDataFrame(bad_rows, bad_schema).select(SF.ceil("s")).collect()
+    with pytest.raises(Exception, match="CAST_INVALID_INPUT"):
+        engine.to_records(engine.build_df(bad_rows, bad_schema).select(F.ceil("s")))
+
+
+@pytest.mark.feature("functions.array_min")
+def test_array_min_against_spark(engine, spark):
+    F = engine.functions
+    schema = _schema(("a", SparkArrayType(_LONG)), ("d", SparkArrayType(_DOUBLE)), ("s", SparkArrayType(_STR)))
+    rows = [
+        ([3, None, 1], [float("nan"), 1.0], ["b", "a", None]),
+        ([], [], []),
+        ([None], [float("nan")], None),
+        (None, None, ["z"]),
+    ]
+    actual = engine.build_df(rows, schema).select(
+        F.array_min("a").alias("a"), F.array_min("d").alias("d"), F.array_min("s").alias("s")
+    )
+    expected = spark.createDataFrame(rows, schema).select(
+        SF.array_min("a").alias("a"), SF.array_min("d").alias("d"), SF.array_min("s").alias("s")
+    )
+    assert_matches_spark(actual, expected, engine)
+
+    # Malformed: a non-array argument.
+    with pytest.raises(Exception, match="DATATYPE_MISMATCH"):
+        spark.createDataFrame(rows, schema).select(SF.array_min(SF.lit("x"))).collect()
+    with pytest.raises(Exception, match="DATATYPE_MISMATCH"):
+        engine.to_records(engine.build_df(rows, schema).select(F.array_min(F.lit("x"))))
+
+
+@pytest.mark.feature("functions.flatten")
+def test_flatten_against_spark(engine, spark):
+    F = engine.functions
+    schema = _schema(("n", SparkArrayType(SparkArrayType(_LONG))))
+    rows = [([[1, 2], [3]],), ([[], [None]],), ([[], None],), ([],), (None,)]
+    actual = engine.build_df(rows, schema).select(F.flatten("n").alias("r"))
+    expected = spark.createDataFrame(rows, schema).select(SF.flatten("n").alias("r"))
+    assert_matches_spark(actual, expected, engine)
+
+    # Malformed: an array that isn't an array of arrays.
+    flat_schema = _schema(("a", SparkArrayType(_LONG)))
+    with pytest.raises(Exception, match="DATATYPE_MISMATCH"):
+        spark.createDataFrame([([1],)], flat_schema).select(SF.flatten("a")).collect()
+    with pytest.raises(Exception, match="DATATYPE_MISMATCH"):
+        engine.to_records(engine.build_df([([1],)], flat_schema).select(F.flatten("a")))
+
+
+@pytest.mark.feature("functions.aggregate")
+def test_aggregate_against_spark(engine, spark):
+    """Array fold: null array is null, an empty one gives the zero (then ``finish``), null elements reach ``merge``."""
+    F = engine.functions
+    schema = _schema(
+        ("a", SparkArrayType(_LONG)), ("d", SparkArrayType(_DOUBLE)), ("b", SparkArrayType(SparkBooleanType()))
+    )
+    rows = [([1, 2, None], [1.5, 2.0], [None, True]), ([], [], []), (None, None, None)]
+
+    def select(df, fn):
+        return df.select(
+            fn.aggregate("a", fn.lit(0).cast("bigint"), lambda acc, x: acc + fn.coalesce(x, fn.lit(0))).alias("sum"),
+            fn.aggregate("a", fn.lit(0).cast("bigint"), lambda acc, x: acc + x).alias("sum_nulls"),
+            fn.aggregate("d", fn.lit(0.0), lambda acc, x: acc + x, lambda acc: acc * 10).alias("finish"),
+            fn.aggregate("b", fn.lit(False), lambda acc, x: acc | fn.coalesce(x, fn.lit(False))).alias("any"),
+            fn.aggregate(
+                "a",
+                fn.lit(0).cast("bigint"),
+                lambda acc, x: acc + 1,
+                lambda acc: fn.concat(fn.lit("n="), acc.cast("string")),
+            ).alias("count"),
+        )
+
+    actual = select(engine.build_df(rows, schema), F)
+    expected = select(spark.createDataFrame(rows, schema), SF)
+    assert_matches_spark(actual, expected, engine)
+
+    # Malformed: merge must return the zero's exact type, and the first argument must be an array.
+    malformed = [
+        lambda fn: fn.aggregate("a", fn.lit(0), lambda acc, x: acc + x),
+        lambda fn: fn.aggregate("d", fn.lit(0), lambda acc, x: acc + x),
+        lambda fn: fn.aggregate(fn.lit(1), fn.lit(0), lambda acc, x: acc + x),
+    ]
+    for build in malformed:
+        with pytest.raises(Exception, match="DATATYPE_MISMATCH"):
+            spark.createDataFrame(rows, schema).select(build(SF)).collect()
+        with pytest.raises(Exception, match="DATATYPE_MISMATCH"):
+            engine.to_records(engine.build_df(rows, schema).select(build(F)))

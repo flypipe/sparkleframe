@@ -488,6 +488,26 @@ parentheses are gated in `POLARS_NOT_SUPPORTED`.
   non-container type (`"int"`) is accepted instead of raising `INVALID_JSON_SCHEMA`. An unparseable record
   gives null instead of a struct of nulls (`functions.from_json.ddl_schema`).
 
+## APIs only in the Python engine: window frames, lag, pivot and more
+
+These APIs are in the pure-Python engine only. The Polars engine does not have them, so their parity ids are
+gated in `POLARS_NOT_SUPPORTED`:
+
+- `functions.ceil` (without `scale`), `functions.unix_micros`, `functions.timestamp_micros`,
+  `functions.array_min`, `functions.flatten` (`functions.ceil`, `functions.unix_micros`,
+  `functions.timestamp_micros`, `functions.array_min`, `functions.flatten`).
+- `functions.last` as an aggregate (`functions.last.ignorenulls`).
+- `functions.aggregate`, the array fold with `merge` and `finish` lambdas (`functions.aggregate`).
+- Aggregates over a window: the default frame and `rowsBetween` frames (`window.aggregate.default_frame`,
+  `window.aggregate.rows_frame`, `window.aggregate.last_struct_as_of_lookup`).
+- `functions.lag` (`window.lag`).
+- `GroupedData.pivot` (`dataframe.pivot.distinct_values`, `dataframe.pivot.given_values`,
+  `dataframe.pivot.multiple_aggregates`) and `DataFrame.repartition`, a no-op that still resolves its columns
+  (`dataframe.repartition`).
+
+The Python engine still raises `NotImplementedError` for `rangeBetween` with value offsets and `ceil` with a
+`scale`.
+
 ## Decimal arithmetic precision
 
 **Affected operations:** `+`, `-`, `*` with a `DecimalType` operand, e.g. `col("apr") * 100` on a

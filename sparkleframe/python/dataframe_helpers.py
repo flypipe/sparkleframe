@@ -7,7 +7,7 @@ lives here rather than in ``dataframe.py``:
 - Spark's auto-generated output names for unaliased expressions;
 - grouping keys and sort ordering with Spark semantics (NaN equals NaN and sorts last, nulls
   first ascending / last descending unless told otherwise);
-- window ranking functions over partitioned, ordered rows;
+- window ranking, offset and aggregate functions over partitioned, ordered rows and their frames;
 - the small SQL predicate grammar ``DataFrame.filter("rn = 1")`` accepts.
 """
 
@@ -21,6 +21,7 @@ from functools import cmp_to_key
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from sparkleframe.python._errors import not_implemented_yet
+from sparkleframe.python.ast.analyzer import UNBOUNDED_FOLLOWING, UNBOUNDED_PRECEDING
 from sparkleframe.python.ast.evaluator import EvalContext, eval_row
 from sparkleframe.python.ast.expressions import (
     Alias,
@@ -36,7 +37,8 @@ from sparkleframe.python.ast.expressions import (
     UnaryExpression,
     WindowExpression,
 )
-from sparkleframe.python.column_helpers import cast_value, spark_order
+from sparkleframe.python.ast.function_registry import lookup
+from sparkleframe.python.column_helpers import cast_value, spark_order, to_spark_string
 from sparkleframe.python.types import (
     ArrayType,
     BinaryType,
@@ -514,7 +516,8 @@ def sort_rows(rows: List[tuple], orders: List[SortOrder], ctx: EvalContext) -> L
 
 
 def window_values(window: WindowExpression, rows: List[tuple], ctx: EvalContext) -> List[Any]:
-    """Compute a ranking window function (``row_number`` / ``rank`` / ``dense_rank``) for every row."""
+    """Compute a window function for every row: a ranking function (``row_number`` / ``rank`` /
+    ``dense_rank``), an offset function (``lag``) or an aggregate over the window's resolved frame."""
     partitions: Dict[tuple, List[int]] = {}
     for index, row in enumerate(rows):
         key = group_key([eval_row(p, row, ctx) for p in window.partition_by])
@@ -522,18 +525,102 @@ def window_values(window: WindowExpression, rows: List[tuple], ctx: EvalContext)
     order_keys = [tuple(eval_row(o.child, row, ctx) for o in window.order_by) for row in rows]
     compare = sort_comparator(window.order_by)
     result: List[Any] = [None] * len(rows)
-    name = window.function.name
+    function = window.function
+    kind = lookup(function.name).kind
     for indices in partitions.values():
         ordered = sorted(indices, key=cmp_to_key(lambda a, b: compare(order_keys[a], order_keys[b])))
-        rank = dense = 0
-        previous: Optional[tuple] = None
-        for position, index in enumerate(ordered, start=1):
-            if previous is None or compare(previous, order_keys[index]) != 0:
-                rank = position
-                dense += 1
-                previous = order_keys[index]
-            result[index] = position if name == "row_number" else rank if name == "rank" else dense
+        if kind == "aggregate":
+            _aggregate_over_frames(window, ordered, rows, order_keys, compare, ctx, result)
+        elif kind == "offset":
+            _offset_values(function, ordered, rows, ctx, result)
+        else:
+            _ranking_values(function.name, ordered, order_keys, compare, result)
     return result
+
+
+def _ranking_values(
+    name: str, ordered: List[int], order_keys: List[tuple], compare: Callable[[tuple, tuple], int], result: List[Any]
+) -> None:
+    rank = dense = 0
+    previous: Optional[tuple] = None
+    for position, index in enumerate(ordered, start=1):
+        if previous is None or compare(previous, order_keys[index]) != 0:
+            rank = position
+            dense += 1
+            previous = order_keys[index]
+        result[index] = position if name == "row_number" else rank if name == "rank" else dense
+
+
+def _offset_values(
+    function: FunctionCall, ordered: List[int], rows: List[tuple], ctx: EvalContext, result: List[Any]
+) -> None:
+    """``lag(col, offset, default)``: the value ``offset`` rows before in the partition, else ``default``."""
+    value, default = function.children
+    offset = function.options["offset"]
+    for position, index in enumerate(ordered):
+        source = position - offset
+        if 0 <= source < len(ordered):
+            result[index] = eval_row(value, rows[ordered[source]], ctx)
+        else:
+            result[index] = eval_row(default, rows[index], ctx)
+
+
+def _aggregate_over_frames(
+    window: WindowExpression,
+    ordered: List[int],
+    rows: List[tuple],
+    order_keys: List[tuple],
+    compare: Callable[[tuple, tuple], int],
+    ctx: EvalContext,
+    result: List[Any],
+) -> None:
+    """An aggregate over each row's frame: ``ROWS`` bounds count rows from the current one; ``RANGE`` bounds
+    (unbounded or ``CURRENT ROW``, the analyzer rejects value offsets) reach the current row's peers, the rows
+    with an equal ordering key."""
+    function = window.function
+    aggregate = lookup(function.name).aggregate
+    args = [tuple(eval_row(arg, rows[index], ctx) for arg in function.children) for index in ordered]
+    frame_type, start, end = window.frame
+    size = len(ordered)
+    first_peer = last_peer = 0
+    for position, index in enumerate(ordered):
+        if frame_type == "range":
+            if position == 0 or compare(order_keys[ordered[position - 1]], order_keys[index]) != 0:
+                first_peer = last_peer = position
+                while last_peer + 1 < size and compare(order_keys[ordered[last_peer + 1]], order_keys[index]) == 0:
+                    last_peer += 1
+            low = 0 if start == UNBOUNDED_PRECEDING else first_peer
+            high = size - 1 if end == UNBOUNDED_FOLLOWING else last_peer
+        else:
+            low = 0 if start == UNBOUNDED_PRECEDING else max(0, position + start)
+            high = size - 1 if end == UNBOUNDED_FOLLOWING else min(size - 1, position + end)
+        result[index] = aggregate(args[low : high + 1] if low <= high else [], function)
+
+
+# --------------------------------------------------------------------------- #
+# pivot
+# --------------------------------------------------------------------------- #
+
+
+def pivot_value_list(column_values: List[Any], dtype: Any, given: Optional[List[Any]]) -> List[Any]:
+    """The pivot values: the ``given`` ones cast to the pivot column's type, else the column's distinct values,
+    ascending with null first, as Spark collects them."""
+    if given is not None:
+        return [cast_value(value, dtype, strict=True) for value in given]
+    distinct: Dict[tuple, Any] = {}
+    for value in column_values:
+        distinct.setdefault(group_key([value]), value)
+    present = sorted(
+        (v for v in distinct.values() if v is not None), key=cmp_to_key(lambda a, b: spark_order(a, b, dtype))
+    )
+    return ([None] if len(present) < len(distinct) else []) + present
+
+
+def pivot_column_name(value: Any, dtype: Any, agg_item: Expression, agg_count: int) -> str:
+    """The pivoted column's name: the value as a string (``null`` for null), suffixed with the aggregate's name
+    when there are several aggregates."""
+    name = "null" if value is None else to_spark_string(value, dtype)
+    return name if agg_count == 1 else f"{name}_{output_name(agg_item)}"
 
 
 def find_nodes(expr: Expression, predicate: Callable[[Expression], bool], stop_at: Tuple[type, ...] = ()) -> List:

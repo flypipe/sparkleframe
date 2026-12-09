@@ -286,21 +286,94 @@ class _Analyzer:
 
     def _window(self, expr: WindowExpression) -> Expression:
         function = self.resolve(expr.function)
-        if not isinstance(function, FunctionCall) or lookup(function.name).kind != "window":
-            not_implemented_yet(f"window aggregate {function!r}")
+        kind = lookup(function.name).kind if isinstance(function, FunctionCall) else None
+        if kind not in ("window", "offset", "aggregate"):
+            not_implemented_yet(f"window function {function!r}")
         partition_by = [self.resolve(p) for p in expr.partition_by]
         order_by = [self.resolve(o) for o in expr.order_by]
-        if not order_by:
+        if kind == "window" and not order_by:
             raise AnalysisException(
                 f"[WINDOW_FUNCTION_WITHOUT_ORDER_CLAUSE] Window function {function.name}() requires an ORDER BY "
                 f"clause in the window specification."
             )
-        resolved = WindowExpression(function, partition_by, order_by)
+        if kind == "offset" and not order_by:
+            raise AnalysisException(
+                f"Window function {function.name}() requires window to be ordered, please add ORDER BY clause."
+            )
+        frame = _window_frame(function.name, kind, expr.frame, order_by)
+        resolved = WindowExpression(function, partition_by, order_by, frame)
         resolved.data_type = function.data_type
         return resolved
 
     def _star(self, expr: Star) -> Expression:
         raise AnalysisException("[INVALID_USAGE_OF_STAR_OR_REGEX] Invalid usage of '*' in expression.")
+
+
+# PySpark's ``Window`` turns a bound at or past these into ``unboundedPreceding`` / ``unboundedFollowing``.
+UNBOUNDED_PRECEDING = -(2**63)
+UNBOUNDED_FOLLOWING = 2**63 - 1
+
+
+def _window_frame(name: str, kind: str, frame: Optional[tuple], order_by: List[Expression]) -> Optional[tuple]:
+    """Validate the spec's frame for a ``kind`` window function and return the frame it runs over.
+
+    Ranking functions only run over ``ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`` and offset functions
+    over no frame, so a different explicit frame is an error, as in Spark. Aggregates run over the spec's frame,
+    or Spark's default: ``RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`` when the window is ordered, the
+    whole partition when it is not.
+    """
+    if frame is not None:
+        frame_type, start, end = frame
+        frame = (
+            frame_type,
+            UNBOUNDED_PRECEDING if start <= UNBOUNDED_PRECEDING + 1 else start,
+            UNBOUNDED_FOLLOWING if end >= UNBOUNDED_FOLLOWING else end,
+        )
+    if kind == "window":
+        if frame is not None and frame != ("rows", UNBOUNDED_PRECEDING, 0):
+            raise AnalysisException(
+                f"Window Frame {_frame_sql(frame)} must match the required frame ROWS BETWEEN UNBOUNDED PRECEDING "
+                f"AND CURRENT ROW."
+            )
+        return None
+    if kind == "offset":
+        if frame is not None:
+            raise AnalysisException(f"Cannot specify window frame for {name} function.")
+        return None
+    if frame is None:
+        return ("range", UNBOUNDED_PRECEDING, 0) if order_by else ("rows", UNBOUNDED_PRECEDING, UNBOUNDED_FOLLOWING)
+    frame_type, start, end = frame
+    if start > end:
+        raise AnalysisException(
+            f'[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_WRONG_COMPARISON] Cannot resolve "{_frame_sql(frame)}" due '
+            f"to data type mismatch: The lower bound of a window frame must be less than or equal to the upper bound."
+        )
+    if frame_type == "range" and any(
+        bound not in (UNBOUNDED_PRECEDING, 0, UNBOUNDED_FOLLOWING) for bound in (start, end)
+    ):
+        if len(order_by) != 1:
+            raise AnalysisException(
+                f'[DATATYPE_MISMATCH.RANGE_FRAME_MULTI_ORDER] Cannot resolve "{_frame_sql(frame)}" due to data type '
+                f"mismatch: A range window frame with value boundaries cannot be used in a window specification with "
+                f"multiple order by expressions."
+            )
+        not_implemented_yet("window range frames with value offsets")
+    return frame
+
+
+def _frame_sql(frame: tuple) -> str:
+    frame_type, start, end = frame
+
+    def bound(value: int) -> str:
+        if value == UNBOUNDED_PRECEDING:
+            return "UNBOUNDED PRECEDING"
+        if value == UNBOUNDED_FOLLOWING:
+            return "UNBOUNDED FOLLOWING"
+        if value == 0:
+            return "CURRENT ROW"
+        return f"{value} FOLLOWING"
+
+    return f"{frame_type.upper()} BETWEEN {bound(start)} AND {bound(end)}"
 
 
 class _Resolved(Expression):

@@ -158,15 +158,25 @@ def _seconds_to_timestamp(seconds: Any) -> datetime:
         raise _Malformed
     micros = int(Decimal(repr(seconds) if isinstance(seconds, float) else seconds) * _MICROS)
     try:
-        return (_EPOCH + timedelta(microseconds=micros)).astimezone().replace(tzinfo=None)
+        return micros_to_timestamp(micros)
     except OverflowError:
         raise _Overflow from None
 
 
+def timestamp_to_micros(value: datetime) -> int:
+    """Microseconds since the epoch of a session-local timestamp (``unix_micros``)."""
+    delta = value.astimezone() - _EPOCH
+    return (delta.days * 86_400 + delta.seconds) * _MICROS + delta.microseconds
+
+
+def micros_to_timestamp(micros: int) -> datetime:
+    """The session-local timestamp ``micros`` microseconds after the epoch (``timestamp_micros``)."""
+    return (_EPOCH + timedelta(microseconds=micros)).astimezone().replace(tzinfo=None)
+
+
 def _timestamp_to_number(value: datetime, target_type: Any) -> Any:
     """Spark's timestamp -> numeric: whole seconds (floored) for integrals, fractional seconds otherwise."""
-    delta = value.astimezone() - _EPOCH
-    micros = (delta.days * 86_400 + delta.seconds) * _MICROS + delta.microseconds
+    micros = timestamp_to_micros(value)
     if isinstance(target_type, (ByteType, ShortType, IntegerType, LongType)):
         return _to_integral(micros // _MICROS, target_type)
     seconds = micros / _MICROS
