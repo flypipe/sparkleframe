@@ -654,6 +654,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#apis-only-in-the-python-engine-window-frames-lag-pivot-and-more" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        APIs only in the Python engine: window frames, lag, pivot and more
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#decimal-arithmetic-precision" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1097,6 +1108,24 @@ parentheses are gated in <code>POLARS_NOT_SUPPORTED</code>.</p>
   non-container type (<code>"int"</code>) is accepted instead of raising <code>INVALID_JSON_SCHEMA</code>. An unparseable record
   gives null instead of a struct of nulls (<code>functions.from_json.ddl_schema</code>).</li>
 </ul>
+<h2 id="apis-only-in-the-python-engine-window-frames-lag-pivot-and-more">APIs only in the Python engine: window frames, lag, pivot and more</h2>
+<p>These APIs are in the pure-Python engine only. The Polars engine does not have them, so their parity ids are
+gated in <code>POLARS_NOT_SUPPORTED</code>:</p>
+<ul>
+<li><code>functions.ceil</code> (without <code>scale</code>), <code>functions.unix_micros</code>, <code>functions.timestamp_micros</code>,
+  <code>functions.array_min</code>, <code>functions.flatten</code> (<code>functions.ceil</code>, <code>functions.unix_micros</code>,
+  <code>functions.timestamp_micros</code>, <code>functions.array_min</code>, <code>functions.flatten</code>).</li>
+<li><code>functions.last</code> as an aggregate (<code>functions.last.ignorenulls</code>).</li>
+<li><code>functions.aggregate</code>, the array fold with <code>merge</code> and <code>finish</code> lambdas (<code>functions.aggregate</code>).</li>
+<li>Aggregates over a window: the default frame and <code>rowsBetween</code> frames (<code>window.aggregate.default_frame</code>,
+  <code>window.aggregate.rows_frame</code>, <code>window.aggregate.last_struct_as_of_lookup</code>).</li>
+<li><code>functions.lag</code> (<code>window.lag</code>).</li>
+<li><code>GroupedData.pivot</code> (<code>dataframe.pivot.distinct_values</code>, <code>dataframe.pivot.given_values</code>,
+  <code>dataframe.pivot.multiple_aggregates</code>) and <code>DataFrame.repartition</code>, a no-op that still resolves its columns
+  (<code>dataframe.repartition</code>).</li>
+</ul>
+<p>The Python engine still raises <code>NotImplementedError</code> for <code>rangeBetween</code> with value offsets and <code>ceil</code> with a
+<code>scale</code>.</p>
 <h2 id="decimal-arithmetic-precision">Decimal arithmetic precision</h2>
 <p><strong>Affected operations:</strong> <code>+</code>, <code>-</code>, <code>*</code> with a <code>DecimalType</code> operand, e.g. <code>col("apr") * 100</code> on a
 <code>decimal(5,4)</code> column.</p>
