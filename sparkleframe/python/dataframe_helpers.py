@@ -18,6 +18,7 @@ import re
 from datetime import date, datetime
 from decimal import Decimal
 from functools import cmp_to_key
+from operator import itemgetter
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from sparkleframe.python._errors import not_implemented_yet
@@ -472,7 +473,11 @@ def output_name(expr: Expression) -> str:
 
 def group_key(values: Sequence[Any]) -> tuple:
     """A hashable key treating NaN as equal to NaN and -0.0 as 0.0, like Spark's grouping."""
-    return tuple(_key_value(v) for v in values)
+    return tuple([v if type(v) in _PLAIN_KEYS else _key_value(v) for v in values])
+
+
+# Values that already are their own grouping key.
+_PLAIN_KEYS = frozenset({type(None), str, int, bool, Decimal, date, datetime, bytes})
 
 
 def _key_value(value: Any) -> Any:
@@ -518,17 +523,18 @@ def sort_rows(rows: List[tuple], orders: List[SortOrder], ctx: EvalContext) -> L
 def window_values(window: WindowExpression, rows: List[tuple], ctx: EvalContext) -> List[Any]:
     """Compute a window function for every row: a ranking function (``row_number`` / ``rank`` /
     ``dense_rank``), an offset function (``lag``) or an aggregate over the window's resolved frame."""
-    partitions: Dict[tuple, List[int]] = {}
-    for index, row in enumerate(rows):
-        key = group_key([eval_row(p, row, ctx) for p in window.partition_by])
-        partitions.setdefault(key, []).append(index)
-    order_keys = [tuple(eval_row(o.child, row, ctx) for o in window.order_by) for row in rows]
-    compare = sort_comparator(window.order_by)
     result: List[Any] = [None] * len(rows)
+    if not rows:
+        return result
+    # Several functions over one window spec, as in ``select(*[last(c).over(w) for c in ...])``, share its ordering.
+    spec = (tuple(map(_expression_key, window.partition_by)), tuple(map(_expression_key, window.order_by)))
+    if spec not in ctx.window_orderings:
+        ctx.window_orderings[spec] = _ordered_partitions(window, rows, ctx)
+    partitions, order_keys = ctx.window_orderings[spec]
+    compare = sort_comparator(window.order_by)
     function = window.function
     kind = lookup(function.name).kind
-    for indices in partitions.values():
-        ordered = sorted(indices, key=cmp_to_key(lambda a, b: compare(order_keys[a], order_keys[b])))
+    for ordered in partitions:
         if kind == "aggregate":
             _aggregate_over_frames(window, ordered, rows, order_keys, compare, ctx, result)
         elif kind == "offset":
@@ -536,6 +542,32 @@ def window_values(window: WindowExpression, rows: List[tuple], ctx: EvalContext)
         else:
             _ranking_values(function.name, ordered, order_keys, compare, result)
     return result
+
+
+def _ordered_partitions(
+    window: WindowExpression, rows: List[tuple], ctx: EvalContext
+) -> Tuple[List[List[int]], List[tuple]]:
+    """The window's partitions, each the positions of its rows in window order, and every row's ordering key."""
+    partitions: Dict[tuple, List[int]] = {}
+    for index, row in enumerate(rows):
+        key = group_key([eval_row(p, row, ctx) for p in window.partition_by])
+        partitions.setdefault(key, []).append(index)
+    order_keys = [tuple([eval_row(o.child, row, ctx) for o in window.order_by]) for row in rows]
+    compare = sort_comparator(window.order_by)
+    by_order = cmp_to_key(lambda a, b: compare(order_keys[a], order_keys[b]))
+    return [sorted(indices, key=by_order) for indices in partitions.values()], order_keys
+
+
+def _expression_key(expr: Expression) -> tuple:
+    """A key equal for two resolved expressions only if they compute the same: columns, casts of them and their
+    sort orders by structure, anything else (it may be non-deterministic) by identity."""
+    if isinstance(expr, AttributeReference):
+        return ("column", expr.index)
+    if isinstance(expr, Cast):
+        return ("cast", _expression_key(expr.child), expr.target_type, expr.strict)
+    if isinstance(expr, SortOrder):
+        return ("sort", _expression_key(expr.child), expr.ascending, expr.nulls_first)
+    return ("node", id(expr))
 
 
 def _ranking_values(
@@ -634,8 +666,19 @@ def find_nodes(expr: Expression, predicate: Callable[[Expression], bool], stop_a
             continue
         if isinstance(node, stop_at):
             continue
-        stack.extend(c for c in node.children if isinstance(c, Expression))
+        stack.extend(node.children)
     return found
+
+
+def row_projector(columns: List[Optional[int]]) -> Callable[[tuple], List[Any]]:
+    """A copier of a row's cells into output order: ``columns`` holds each output cell's input position, ``None``
+    for the computed ones, which hold an arbitrary value until the caller fills them in."""
+    copied = [c for c in columns if c is not None]
+    if not copied:
+        width = len(columns)
+        return lambda row: [None] * width
+    getter = itemgetter(*[copied[0] if c is None else c for c in columns])
+    return (lambda row: [getter(row)]) if len(columns) == 1 else (lambda row: list(getter(row)))
 
 
 # --------------------------------------------------------------------------- #

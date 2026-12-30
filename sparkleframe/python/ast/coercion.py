@@ -76,20 +76,32 @@ def _string_arith_promote_type(numeric_dt: Any) -> Any:
     return LongType() if _is_integral(numeric_dt) else DoubleType()
 
 
+# One shared instance per parameterless literal type: a query types every literal it holds, and
+# ``find_wider_type`` recognizes the same instance without comparing the types.
+_NULL, _BOOLEAN, _INT, _LONG, _DOUBLE, _STRING = (
+    NullType(),
+    BooleanType(),
+    IntegerType(),
+    LongType(),
+    DoubleType(),
+    StringType(),
+)
+
+
 def infer_literal_type(value: Any) -> Any:
     """Infer the PySpark type of a Python literal (minimal set this slice needs)."""
     if value is None:
-        return NullType()
+        return _NULL
     # ``bool`` is a subclass of ``int`` — check it first.
     if isinstance(value, bool):
-        return BooleanType()
+        return _BOOLEAN
     if isinstance(value, int):
         # Spark widens an out-of-int32-range literal to bigint.
-        return IntegerType() if -(2**31) <= value < 2**31 else LongType()
+        return _INT if -(2**31) <= value < 2**31 else _LONG
     if isinstance(value, float):
-        return DoubleType()
+        return _DOUBLE
     if isinstance(value, str):
-        return StringType()
+        return _STRING
     if isinstance(value, Decimal):
         return _decimal_literal_type(value)
     # ``datetime`` is a subclass of ``date`` — check it first. A naive datetime is a session-local
@@ -302,8 +314,10 @@ def _wider_type_for_string(other: Any) -> Optional[Any]:
 
 def find_wider_common_type(types: list) -> Optional[Any]:
     """Fold :func:`find_wider_type` over ``types`` (``None`` if any pair has no common type)."""
-    result: Any = NullType()
+    result: Any = _NULL
     for dtype in types:
+        if dtype is result:
+            continue
         result = find_wider_type(result, dtype)
         if result is None:
             return None

@@ -13,6 +13,7 @@ import pytest
 from sparkleframe.python.types import IntegerType, LongType, StructField, StructType
 
 import sparkleframe.python.functions as F
+from sparkleframe.python.ast.analyzer import AnalysisException
 from sparkleframe.python.dataframe import DataFrame
 
 
@@ -105,3 +106,43 @@ class TestSelectOrchestration:
     def test_select_non_column_arg_raises(self):
         with pytest.raises(TypeError, match="NOT_LIST_OF_COLUMN_OR_STR"):
             self._three_col_int_df().select(5)
+
+
+class TestCopiedColumns:
+    """Columns a projection copies skip the analyzer; they must keep its name, type and lineage rules."""
+
+    _SCHEMA = StructType([StructField("a", IntegerType(), False), StructField("B", LongType(), True, {"k": 1})])
+
+    def test_copied_and_computed_columns_keep_their_order(self):
+        out = DataFrame([(1, 2)], self._SCHEMA).select("B", (F.col("a") + 1).alias("next"), F.col("a").alias("x"))
+        assert out.columns == ["B", "next", "x"]
+        assert out._rows == [(2, 2, 1)]
+
+    def test_copied_fields_are_nullable_and_drop_metadata(self):
+        out = DataFrame([(1, 2)], self._SCHEMA).withColumn("c", F.lit(1))
+        assert [(f.name, f.nullable, f.metadata) for f in out.schema.fields] == [
+            ("a", True, {}),
+            ("B", True, {}),
+            ("c", True, {}),
+        ]
+
+    def test_with_column_replaces_in_place_whatever_the_case(self):
+        out = DataFrame([(1, 2)], self._SCHEMA).withColumn("b", F.col("a"))
+        assert out.columns == ["a", "b"]
+        assert out._rows == [(1, 1)]
+
+    def test_plain_copy_keeps_the_source_reference_and_an_alias_drops_it(self):
+        df = DataFrame([(1, 2)], self._SCHEMA)
+        kept, aliased = df.select("a"), df.select(F.col("a").alias("a"))
+        assert df._plan_id in kept._plan_sets[0]
+        assert df._plan_id not in aliased._plan_sets[0]
+
+    def test_repeated_name_stays_ambiguous(self):
+        df = DataFrame([(1, 2)], self._SCHEMA)
+        both = df.crossJoin(DataFrame([(3, 4)], self._SCHEMA))
+        with pytest.raises(AnalysisException, match="AMBIGUOUS_REFERENCE"):
+            both.select("a")
+
+    def test_frame_without_a_schema_raises_the_analysis_error(self):
+        with pytest.raises(AnalysisException, match="no schema in hand"):
+            DataFrame(None).select("a")

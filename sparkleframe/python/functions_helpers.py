@@ -14,7 +14,8 @@ import math
 import re
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Any, Dict, List, Optional, Tuple
+from functools import lru_cache
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sparkleframe.python._errors import not_implemented_yet
@@ -118,6 +119,7 @@ def java_replacement(match: "re.Match[str]", replacement: str) -> str:
     return "".join(out)
 
 
+@lru_cache(maxsize=512)
 def compile_java_regex(pattern: str) -> "re.Pattern[str]":
     """Compile a Java regex; malformed patterns raise Spark's ``INVALID_PARAMETER_VALUE.PATTERN``.
 
@@ -628,9 +630,12 @@ def _first_key_wins(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
     return result
 
 
+_JSON_DECODER = json.JSONDecoder(parse_float=JsonNumber, parse_int=JsonNumber, object_pairs_hook=_first_key_wins)
+
+
 def load_json(text: str) -> Any:
     """Parse JSON keeping number source text; raises ``ValueError`` on malformed input."""
-    return json.loads(text, parse_float=JsonNumber, parse_int=JsonNumber, object_pairs_hook=_first_key_wins)
+    return _JSON_DECODER.decode(text)
 
 
 def json_text(value: Any) -> str:
@@ -690,16 +695,29 @@ def _double_quoted(text: str) -> str:
     return "".join(out)
 
 
+# Pipelines extract many fields of one JSON column, one ``get_json_object`` each, so the documents parsed last are
+# kept. Both bounds limit what the process holds on to: at most this many documents, none longer than this.
+_JSON_CACHE_DOCUMENTS = 256
+_JSON_CACHE_MAX_LENGTH = 16_384
+
+
+def _json_document(text: str) -> Any:
+    """``get_json_object``'s parsed document, shared between calls: callers only read it."""
+    return _cached_json_document(text) if len(text) <= _JSON_CACHE_MAX_LENGTH else load_json(_double_quoted(text))
+
+
+@lru_cache(maxsize=_JSON_CACHE_DOCUMENTS)
+def _cached_json_document(text: str) -> Any:
+    return load_json(_double_quoted(text))
+
+
 _JSON_PATH_STEP_RE = re.compile(r"\.([^.\[\]]+)|\['([^']*)'\]|\[(\d+)\]|\[\*\]")
 
 
-def get_json_object(text: str, path: str) -> Optional[str]:
-    """Spark's ``get_json_object``: ``$``-rooted dotted / bracketed path; strings come back unquoted."""
+@lru_cache(maxsize=1024)
+def _json_path_steps(path: str) -> Optional[Tuple[Tuple[str, Any], ...]]:
+    """A JSON path as ``(kind, step)`` pairs, or ``None`` when it is malformed."""
     if not path.startswith("$"):
-        return None
-    try:
-        node = load_json(_double_quoted(text))
-    except ValueError:
         return None
     steps: List[Tuple[str, Any]] = []
     pos = 1
@@ -715,6 +733,18 @@ def get_json_object(text: str, path: str) -> Optional[str]:
         else:
             steps.append(("wildcard", None))
         pos = match.end()
+    return tuple(steps)
+
+
+def get_json_object(text: str, path: str) -> Optional[str]:
+    """Spark's ``get_json_object``: ``$``-rooted dotted / bracketed path; strings come back unquoted."""
+    steps = _json_path_steps(path)
+    if steps is None:
+        return None
+    try:
+        node = _json_document(text)
+    except ValueError:
+        return None
     if any(kind == "wildcard" for kind, _ in steps):
         out: List[str] = []
         return "".join(out) if _evaluate_json_path(node, steps, _RAW, out) else None
@@ -737,7 +767,7 @@ def get_json_object(text: str, path: str) -> Optional[str]:
 _RAW, _QUOTED, _FLATTEN = "raw", "quoted", "flatten"
 
 
-def _evaluate_json_path(node: Any, steps: List[Tuple[str, Any]], style: str, out: List[str]) -> bool:
+def _evaluate_json_path(node: Any, steps: Sequence[Tuple[str, Any]], style: str, out: List[str]) -> bool:
     """Spark's ``GetJsonObject.evaluatePath`` for paths with ``[*]``: append the JSON written, return whether it matched.
 
     A top-level string is written unquoted (raw); under a wildcard values are quoted JSON, and a

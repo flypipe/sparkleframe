@@ -38,7 +38,7 @@ class Literal(Expression):
     """A constant, e.g. ``lit(1)`` or ``lit(None)``."""
 
     def __init__(self, value: Any, data_type: Any = None) -> None:
-        super().__init__()
+        self.children = []  # as ``Expression.__init__`` does: a query builds more literals than any other node
         self.value = value
         # A literal's type may be supplied at build time (e.g. a typed null); otherwise the
         # analyzer infers it from ``value``.
@@ -138,9 +138,11 @@ class FunctionCall(Expression):
     """
 
     def __init__(self, name: str, args: List[Expression], options: Optional[Dict[str, Any]] = None) -> None:
-        super().__init__(list(args))
+        super().__init__(args)
         self.name = name
         self.options: Dict[str, Any] = dict(options) if options else {}
+        # Set by the analyzer: the value depends on no row, so the evaluator computes it once per query.
+        self.constant = False
 
     @property
     def args(self) -> List[Expression]:

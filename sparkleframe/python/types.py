@@ -30,7 +30,7 @@ class DataType:
         return hash(str(self))
 
     def __eq__(self, other: Any) -> bool:
-        return isinstance(other, self.__class__) and self.__dict__ == other.__dict__
+        return self is other or (isinstance(other, self.__class__) and self.__dict__ == other.__dict__)
 
     def __ne__(self, other: Any) -> bool:
         return not self.__eq__(other)

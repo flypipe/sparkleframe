@@ -22,7 +22,8 @@ import re
 import struct
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from decimal import ROUND_HALF_UP, Context, Decimal
-from typing import Any, Optional
+from functools import lru_cache
+from typing import Any, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import numpy
@@ -200,6 +201,12 @@ def _to_integral(value: Any, target_type: Any) -> int:
 _DECIMAL_CONTEXT = Context(prec=120, rounding=ROUND_HALF_UP)
 
 
+@lru_cache(maxsize=None)
+def _decimal_bounds(precision: int, scale: int) -> Tuple[Decimal, Decimal]:
+    """The step between two values of ``decimal(precision, scale)``, and the first absolute value it can't hold."""
+    return Decimal(1).scaleb(-scale), Decimal(10) ** (precision - scale)
+
+
 def to_decimal(value: Any, target_type: Any) -> Decimal:
     """Round ``value`` HALF_UP to ``target_type``'s scale; raise ``_Overflow`` if it exceeds the precision."""
     if isinstance(value, bool):
@@ -209,9 +216,9 @@ def to_decimal(value: Any, target_type: Any) -> Decimal:
             raise _Overflow
         value = Decimal(repr(value))
     exact = value if isinstance(value, Decimal) else Decimal(value)
-    quantum = Decimal(1).scaleb(-target_type.scale)
+    quantum, limit = _decimal_bounds(target_type.precision, target_type.scale)
     result = exact.quantize(quantum, context=_DECIMAL_CONTEXT)
-    if abs(result) >= Decimal(10) ** (target_type.precision - target_type.scale):
+    if abs(result) >= limit:
         raise _Overflow
     return result.copy_abs() if result.is_zero() else result  # Java's BigDecimal has no negative zero
 
