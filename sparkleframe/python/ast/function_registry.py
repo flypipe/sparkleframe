@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from functools import cmp_to_key
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from sparkleframe.python._errors import not_implemented_yet
 from sparkleframe.python.ast import coercion
@@ -1575,7 +1575,7 @@ register(
 )
 
 
-def _agg_first(rows: List[tuple], node: FunctionCall) -> Any:
+def _agg_first(rows: Iterable[tuple], node: FunctionCall) -> Any:
     for row in rows:
         if row[0] is not None or not node.options.get("ignorenulls"):
             return row[0]
@@ -1586,7 +1586,7 @@ register("first", FunctionSpec(_same_as_first, kind="aggregate", aggregate=_agg_
 
 
 def _agg_last(rows: List[tuple], node: FunctionCall) -> Any:
-    return _agg_first(rows[::-1], node)
+    return _agg_first(reversed(rows), node)
 
 
 register("last", FunctionSpec(_same_as_first, kind="aggregate", aggregate=_agg_last))

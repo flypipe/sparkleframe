@@ -142,6 +142,9 @@ POLARS_NOT_SUPPORTED = {
     "window.aggregate.last_struct_as_of_lookup",
     "window.aggregate.rows_frame",
     "window.lag",
+    "window.many_functions_over_equal_specs",
+    # create_map keeps duplicate keys instead of raising — see docs/known_gaps.md "Duplicate keys in create_map".
+    "functions.create_map.literal_duplicate_key_raises_when_reached",
 }
 
 # Python engine — gated behaviors awaiting the build → analyze → evaluate engine

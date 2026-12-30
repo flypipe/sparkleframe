@@ -2149,6 +2149,60 @@ def test_create_map_getitem_against_spark(engine, spark):
     assert_matches_spark(sf.select("got"), sp.select("got"), engine)
 
 
+@pytest.mark.feature("functions.create_map.literal_lookup_table")
+def test_create_map_literal_lookup_table_against_spark(engine, spark):
+    """A map of literals looked up by a column on every row: hits, a miss (null) and a null key."""
+    F = engine.functions
+    schema = _schema(("k", _STR))
+    rows = [("a",), ("b",), ("a",), ("missing",), (None,)]
+
+    def build(M):
+        table = M.create_map(M.lit("a"), M.lit(1), M.lit("b"), M.lit(2))
+        return M.col("k"), M.coalesce(table[M.col("k")], M.lit(-1)).alias("got")
+
+    actual = engine.build_df(rows, schema).select(*build(F))
+    assert_matches_spark(actual, spark.createDataFrame(rows, schema).select(*build(SF)), engine)
+
+
+@pytest.mark.feature("functions.create_map.literal_duplicate_key_raises_when_reached")
+def test_create_map_literal_duplicate_key_raises_only_when_reached(engine, spark):
+    """Malformed: a map of literals with a duplicate key raises on the first row that evaluates it, and only then."""
+    F = engine.functions
+    schema = _schema(("k", _STR))
+
+    def build(M):
+        malformed = M.create_map(M.lit("a"), M.lit("x"), M.lit("a"), M.lit("y"))
+        # Not a lookup: Spark's optimizer rewrites one on a literal map to a CASE that never builds the map.
+        return M.when(M.col("k") == "a", M.to_json(malformed)).otherwise(M.lit("other")).alias("got")
+
+    unreached, reached = [("b",), ("c",)], [("b",), ("a",)]
+    actual = engine.build_df(unreached, schema).select(build(F))
+    assert_matches_spark(actual, spark.createDataFrame(unreached, schema).select(build(SF)), engine)
+    with pytest.raises(Exception, match="DUPLICATED_MAP_KEY"):
+        spark.createDataFrame(reached, schema).select(build(SF)).collect()
+    with pytest.raises(Exception, match="DUPLICATED_MAP_KEY"):
+        engine.to_records(engine.build_df(reached, schema).select(build(F)))
+
+
+@pytest.mark.feature("functions.get_json_object.many_paths_of_one_document")
+def test_get_json_object_many_paths_of_one_document_against_spark(engine, spark):
+    """Several fields of the same documents, valid (repeated, longer than the parse cache takes) and malformed."""
+    F = engine.functions
+    schema = _schema(("id", _LONG), ("j", _STR))
+    document = '{"a": {"b": [1, 2.50]}, "s": "text"}'
+    long_document = '{"pad": "' + "x" * 20_000 + '", "s": "long", "a": {"b": [3]}}'
+    texts = [document, document, long_document, '{"a": ', "", None, "[1]"]
+    rows = list(enumerate(texts))
+    paths = ["$.s", "$.a", "$.a.b[0]", "$.a.b[9]", "$.missing"]
+
+    def build(M):
+        return [M.col("id"), *[M.get_json_object("j", path).alias(f"p{i}") for i, path in enumerate(paths)]]
+
+    actual = engine.build_df(rows, schema).select(*build(F))
+    expected = spark.createDataFrame(rows, schema).select(*build(SF))
+    assert_matches_spark(actual, expected, engine)
+
+
 @pytest.mark.feature("functions.try_element_at.lit_int_index")
 def test_try_element_at_with_lit_int_against_spark(engine, spark):
     """try_element_at(array, F.lit(1)) should extract the first element."""

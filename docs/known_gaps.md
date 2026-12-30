@@ -488,6 +488,12 @@ parentheses are gated in `POLARS_NOT_SUPPORTED`.
   non-container type (`"int"`) is accepted instead of raising `INVALID_JSON_SCHEMA`. An unparseable record
   gives null instead of a struct of nulls (`functions.from_json.ddl_schema`).
 
+## Duplicate keys in create_map
+
+**Polars engine.** Spark raises `DUPLICATED_MAP_KEY` when a row builds a map with a repeated key
+(`functions.create_map.literal_duplicate_key_raises_when_reached`). The Polars engine keeps both entries. The Python
+engine raises, and like Spark only when a row reaches the map.
+
 ## APIs only in the Python engine: window frames, lag, pivot and more
 
 These APIs are in the pure-Python engine only. The Polars engine does not have them, so their parity ids are
@@ -498,7 +504,7 @@ gated in `POLARS_NOT_SUPPORTED`:
   `functions.timestamp_micros`, `functions.array_min`, `functions.flatten`).
 - `functions.last` as an aggregate (`functions.last.ignorenulls`).
 - `functions.aggregate`, the array fold with `merge` and `finish` lambdas (`functions.aggregate`).
-- Aggregates over a window: the default frame and `rowsBetween` frames (`window.aggregate.default_frame`,
+- Aggregates over a window: the default frame and `rowsBetween` frames (`window.many_functions_over_equal_specs`, `window.aggregate.default_frame`,
   `window.aggregate.rows_frame`, `window.aggregate.last_struct_as_of_lookup`).
 - `functions.lag` (`window.lag`).
 - `GroupedData.pivot` (`dataframe.pivot.distinct_values`, `dataframe.pivot.given_values`,

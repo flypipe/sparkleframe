@@ -59,21 +59,41 @@ class AnalysisException(Exception):
     """Raised for Spark analysis errors (unresolved / ambiguous columns)."""
 
 
-def analyze(expr: Expression, schema: Any, plan_sets: Optional[Sequence[frozenset]] = None) -> Expression:
+def analyze(
+    expr: Expression,
+    schema: Any,
+    plan_sets: Optional[Sequence[frozenset]] = None,
+    positions: Optional[Dict[str, List[int]]] = None,
+) -> Expression:
     """Resolve ``expr``'s output types against ``schema`` and return the resolved tree.
 
     Args:
         expr: The unresolved expression produced by the build phase.
         schema: The engine ``StructType`` of the frame the expression is applied to.
         plan_sets: Per column, the ids of the frames it can be referenced through (``df["x"]``).
+        positions: ``column_positions(schema)``, when the caller resolves several expressions against it.
     """
-    return _Analyzer(schema, plan_sets).resolve(expr)
+    return _Analyzer(schema, plan_sets, positions).resolve(expr)
+
+
+def column_positions(schema: Any) -> Dict[str, List[int]]:
+    """The positions of each column name of ``schema``: several for a name a join repeated."""
+    positions: Dict[str, List[int]] = {}
+    for index, field in enumerate(schema.fields):
+        positions.setdefault(field.name, []).append(index)
+    return positions
 
 
 class _Analyzer:
-    def __init__(self, schema: Any, plan_sets: Optional[Sequence[frozenset]]) -> None:
+    def __init__(
+        self,
+        schema: Any,
+        plan_sets: Optional[Sequence[frozenset]],
+        positions: Optional[Dict[str, List[int]]] = None,
+    ) -> None:
         self.schema = schema
         self.plan_sets = plan_sets
+        self.positions = positions
         self.lambda_depth = 0
 
     def resolve(self, expr: Expression) -> Expression:
@@ -120,7 +140,9 @@ class _Analyzer:
     def _column_index(self, name: str, plan_id: Optional[Union[int, str]]) -> Optional[int]:
         fields = self.schema.fields
         unquoted = name[1:-1] if len(name) > 1 and name.startswith("`") and name.endswith("`") else name
-        candidates = [i for i, f in enumerate(fields) if f.name == unquoted]
+        if self.positions is None:
+            self.positions = column_positions(self.schema)
+        candidates = self.positions.get(unquoted, [])
         if not candidates:
             candidates = [i for i, f in enumerate(fields) if f.name.lower() == unquoted.lower()]
         if isinstance(plan_id, str):  # an alias qualifier: only that frame's columns
@@ -146,7 +168,7 @@ class _Analyzer:
 
     # --- simple nodes --------------------------------------------------------
     def _literal(self, expr: Literal) -> Expression:
-        return Literal(expr.value, data_type=expr.data_type or coercion.infer_literal_type(expr.value))
+        return expr if expr.data_type else Literal(expr.value, data_type=coercion.infer_literal_type(expr.value))
 
     def _alias(self, expr: Alias) -> Expression:
         child = self.resolve(expr.child)
@@ -269,6 +291,9 @@ class _Analyzer:
         args = [a if isinstance(a, (LambdaFunction, Star)) else self.resolve(a) for a in expr.args]
         resolved = FunctionCall(expr.name, args, expr.options)
         resolved.data_type = spec.resolve(resolved, self)
+        resolved.constant = (
+            spec.kind == "scalar" and bool(resolved.children) and all(map(_is_constant, resolved.children))
+        )
         return resolved
 
     def analyze_lambda(self, func: LambdaFunction, params: List[LambdaVariable]) -> Expression:
@@ -399,6 +424,14 @@ _HANDLERS: Dict[type, Callable[[_Analyzer, Any], Expression]] = {
     Star: _Analyzer._star,
     _Resolved: _Analyzer._passthrough,
 }
+
+
+def _is_constant(expr: Expression) -> bool:
+    """Whether a resolved argument has the same value on every row. Functions without arguments never count: the
+    non-deterministic ones (``rand``, ``uuid``, ``monotonically_increasing_id``) are among them."""
+    while isinstance(expr, (Alias, Cast)):
+        expr = expr.child
+    return isinstance(expr, Literal) or (isinstance(expr, FunctionCall) and expr.constant)
 
 
 def _split_name(name: str) -> List[str]:

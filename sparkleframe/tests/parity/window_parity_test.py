@@ -536,3 +536,35 @@ def test_lag_malformed_raises(engine, spark):
         spark_df.select(SF.lag("v", 1, "x").over(SparkWindow.partitionBy("g").orderBy("t"))).collect()
     with pytest.raises(Exception, match="CAST_INVALID_INPUT"):
         engine.to_records(df.select(F.lag("v", 1, "x").over(W.partitionBy("g").orderBy("t"))))
+
+
+@pytest.mark.feature("window.many_functions_over_equal_specs")
+def test_many_functions_over_equal_specs_against_spark(engine, spark):
+    """Functions of one projection over the same window, and over ones that differ only in direction or partition."""
+
+    def build(M, W):
+        ascending = W.partitionBy("grp").orderBy("ts").rowsBetween(W.unboundedPreceding, 0)
+        return [
+            M.col("grp"),
+            M.col("ts"),
+            M.sum("ts").over(ascending).alias("running"),
+            M.last("val", ignorenulls=True).over(ascending).alias("latest"),
+            M.row_number().over(W.partitionBy("grp").orderBy("ts")).alias("rn"),
+            M.row_number().over(W.partitionBy("grp").orderBy(M.col("ts").desc())).alias("rn_desc"),
+            M.row_number().over(W.partitionBy(M.col("ts") > 4).orderBy("ts")).alias("rn_other_partition"),
+            M.row_number().over(W.partitionBy("grp").orderBy(M.col("ts").cast("string"))).alias("rn_as_text"),
+        ]
+
+    actual = engine.build_df(_EVENTS_ROWS, _EVENTS_SCHEMA).select(*build(engine.functions, engine.Window))
+    expected = spark.createDataFrame(_EVENTS_ROWS, _EVENTS_SCHEMA).select(*build(SF, SparkWindow))
+    assert_matches_spark(actual, expected, engine)
+
+    # Malformed: a valid first window does not hide an unresolved column in the second.
+    def malformed(M, W):
+        return [M.row_number().over(W.partitionBy("grp").orderBy(name)).alias(name) for name in ("ts", "missing")]
+
+    with pytest.raises(Exception, match="UNRESOLVED_COLUMN"):
+        spark.createDataFrame(_EVENTS_ROWS, _EVENTS_SCHEMA).select(*malformed(SF, SparkWindow)).collect()
+    with pytest.raises(Exception):
+        frame = engine.build_df(_EVENTS_ROWS, _EVENTS_SCHEMA)
+        engine.to_records(frame.select(*malformed(engine.functions, engine.Window)))

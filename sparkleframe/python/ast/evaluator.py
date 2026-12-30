@@ -56,7 +56,9 @@ class EvalContext:
         self.now = now or datetime.now()
         self.row_index = 0
         self.window_values: Dict[int, List[Any]] = {}
+        self.window_orderings: Dict[tuple, Any] = {}
         self.agg_values: Dict[int, Any] = {}
+        self.constant_values: Dict[int, Any] = {}
         self.lambda_values: Dict[int, Any] = {}
         self.random_state: Dict[int, Any] = {}
 
@@ -101,7 +103,8 @@ def _alias(expr: Alias, row: Any, ctx: EvalContext) -> Any:
 
 
 def _cast(expr: Cast, row: Any, ctx: EvalContext) -> Any:
-    return cast_value(eval_row(expr.child, row, ctx), expr.target_type, expr.strict, expr.child.data_type)
+    child = expr.children[0]
+    return cast_value(eval_row(child, row, ctx), expr.target_type, expr.strict, child.data_type)
 
 
 def _unary(expr: UnaryExpression, row: Any, ctx: EvalContext) -> Any:
@@ -126,18 +129,13 @@ def _unary(expr: UnaryExpression, row: Any, ctx: EvalContext) -> Any:
 
 def _binary(expr: BinaryExpression, row: Any, ctx: EvalContext) -> Any:
     op = expr.op
+    left_expr, right_expr = expr.children
+    left = eval_row(left_expr, row, ctx)
     if op == "and":
-        left = eval_row(expr.left, row, ctx)
-        if left is False:
-            return False
-        return logical_and(left, eval_row(expr.right, row, ctx))
+        return False if left is False else logical_and(left, eval_row(right_expr, row, ctx))
     if op == "or":
-        left = eval_row(expr.left, row, ctx)
-        if left is True:
-            return True
-        return logical_or(left, eval_row(expr.right, row, ctx))
-    left = eval_row(expr.left, row, ctx)
-    right = eval_row(expr.right, row, ctx)
+        return True if left is True else logical_or(left, eval_row(right_expr, row, ctx))
+    right = eval_row(right_expr, row, ctx)
     if op in ("+", "-", "*", "/"):
         return arithmetic(op, left, right, expr.data_type)
     if op == "**":
@@ -145,9 +143,9 @@ def _binary(expr: BinaryExpression, row: Any, ctx: EvalContext) -> Any:
     if op == "<=>":
         if left is None or right is None:
             return left is None and right is None
-        return compare_values("==", left, right, expr.left.data_type)
+        return compare_values("==", left, right, left_expr.data_type)
     # The analyzer coerced both operands to one type; ordering needs it (NaN, arrays, structs).
-    return compare_values(op, left, right, expr.left.data_type)
+    return compare_values(op, left, right, left_expr.data_type)
 
 
 def _case_when(expr: CaseWhen, row: Any, ctx: EvalContext) -> Any:
@@ -161,15 +159,20 @@ def _function(expr: FunctionCall, row: Any, ctx: EvalContext) -> Any:
     key = id(expr)
     if key in ctx.agg_values:
         return ctx.agg_values[key]
+    if key in ctx.constant_values:
+        return ctx.constant_values[key]
     spec = lookup(expr.name)
     if spec.kind != "scalar":
         raise RuntimeError(f"{spec.kind} function {expr.name}() evaluated outside its DataFrame operation")
     if spec.lazy:
-        return spec.evaluate(expr, row, ctx)
-    values = [eval_row(child, row, ctx) for child in expr.children]
-    if spec.null_propagating and any(v is None for v in values):
-        return None
-    return spec.evaluate(values, expr, ctx)
+        value = spec.evaluate(expr, row, ctx)
+    else:
+        values = [eval_row(child, row, ctx) for child in expr.children]
+        value = None if spec.null_propagating and None in values else spec.evaluate(values, expr, ctx)
+    if expr.constant:
+        # Kept only once a row reached it: a constant that raises still raises exactly where Spark evaluates it.
+        ctx.constant_values[key] = value
+    return value
 
 
 def _window(expr: WindowExpression, row: Any, ctx: EvalContext) -> Any:

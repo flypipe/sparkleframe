@@ -3,6 +3,7 @@
 import pytest
 from sparkleframe.python.types import DoubleType, IntegerType, LongType, StringType, StructField, StructType
 
+import sparkleframe.python.functions as F
 from sparkleframe.python.ast.analyzer import analyze
 from sparkleframe.python.ast.evaluator import evaluate
 from sparkleframe.python.ast.expressions import (
@@ -67,3 +68,35 @@ class TestEvaluate:
     def test_unsupported_node_raises(self):
         with pytest.raises(NotImplementedError):
             evaluate(Star(), [{"a": 1}])
+
+
+class TestConstantCalls:
+    """A function call whose arguments are all literals is evaluated once per query, on the first row reaching it."""
+
+    def _resolved(self, column):
+        return analyze(column._expr, _schema(("a", IntegerType())))
+
+    def test_evaluated_once_for_all_rows(self):
+        table = F.create_map(F.lit("k"), F.lit(1))
+        first, second = evaluate(self._resolved(table), [{"a": 1}, {"a": 2}])
+        assert first == {"k": 1}
+        assert first is second
+
+    def test_marks_only_calls_that_depend_on_no_row(self):
+        assert self._resolved(F.concat(F.lit("x"), F.lit("y"))).constant
+        assert self._resolved(F.concat(F.lit("x"), F.lower(F.lit("Y")))).constant
+        assert not self._resolved(F.concat(F.lit("x"), F.col("a"))).constant
+
+    @pytest.mark.parametrize("function", [F.rand, F.uuid, F.monotonically_increasing_id])
+    def test_non_deterministic_calls_vary_by_row(self, function):
+        expr = self._resolved(F.concat(F.lit("x"), function().cast("string")))
+        assert not expr.constant
+        first, second = evaluate(expr, [{"a": 1}, {"a": 2}])
+        assert first != second
+
+    def test_error_raises_only_when_a_row_reaches_it(self):
+        duplicated = F.create_map(F.lit("k"), F.lit(1), F.lit("k"), F.lit(2))
+        expr = self._resolved(F.when(F.col("a") == 1, duplicated["k"]).otherwise(F.lit(0)))
+        assert evaluate(expr, [{"a": 2}, {"a": 3}]) == [0, 0]
+        with pytest.raises(ValueError, match="DUPLICATED_MAP_KEY"):
+            evaluate(expr, [{"a": 2}, {"a": 1}])

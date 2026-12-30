@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from sparkleframe.base.dataframe import DataFrame as BaseDataFrame
 from sparkleframe.python.ast import coercion
-from sparkleframe.python.ast.analyzer import AnalysisException, analyze
+from sparkleframe.python.ast.analyzer import AnalysisException, analyze, column_positions
 from sparkleframe.python.ast.evaluator import EvalContext, eval_row
 from sparkleframe.python.ast.expressions import (
     Alias,
@@ -40,6 +40,7 @@ from sparkleframe.python.dataframe_helpers import (
     parse_sql_predicate,
     pivot_column_name,
     pivot_value_list,
+    row_projector,
     rows_as_dicts,
     sort_rows,
     tabular_input,
@@ -90,27 +91,23 @@ _JOIN_TYPES = {
 }
 
 
+_NO_PLANS: frozenset = frozenset()
+
+
 class DataFrame(BaseDataFrame):
     def __init__(self, data: Any, schema: Optional[Any] = None, _plan_sets: Optional[List[frozenset]] = None) -> None:
         super().__init__(df=None)
-        rows, schema = tabular_input(
-            data, parse_ddl_schema(schema, pyspark_colons=True) if isinstance(schema, str) else schema
-        )
-        if isinstance(schema, DataType) and not isinstance(schema, StructType):
-            # A single type names one ``value`` column; each input item is that column's value.
-            rows, schema = [(value,) for value in rows], StructType([StructField("value", schema, True)])
-        if schema is not None and not isinstance(schema, StructType):
-            schema = infer_schema(rows, list(schema))
-        elif schema is None and rows:
-            schema = infer_schema(rows, None)
-        if isinstance(schema, StructType) and _plan_sets is None:
-            rows = normalize_rows(rows, schema)  # user input; derived frames already hold normalized tuples
+        # Derived frames (``_derive``) already hold normalized tuples and their schema; user input doesn't.
+        rows, schema = _input_rows(data, schema) if _plan_sets is None else (data, schema)
         self._rows: List[tuple] = rows
         self._schema = schema
         self._plan_id = next(_PLAN_IDS)
         width = len(schema.fields) if isinstance(schema, StructType) else 0
         base = _plan_sets or [frozenset()] * width
-        self._plan_sets: List[frozenset] = [s | {self._plan_id} for s in base]
+        # Most columns come from one frame and share its set, so each distinct set is extended once.
+        extended = {s: s | {self._plan_id} for s in set(base)}
+        self._plan_sets: List[frozenset] = [extended[s] for s in base]
+        self._positions: Optional[Dict[str, List[int]]] = None
 
     # --- metadata ---------------------------------------------------------------
     @property
@@ -132,7 +129,7 @@ class DataFrame(BaseDataFrame):
     def __getitem__(self, item: Union[int, str, Column, List, Tuple]) -> Union[Column, "DataFrame"]:
         if isinstance(item, str):
             column = Column(AttributeReference(item, self._plan_id))
-            analyze(column._expr, self._schema, self._plan_sets)  # Spark resolves df["x"] eagerly
+            self._resolve(column._expr)  # Spark resolves df["x"] eagerly
             return column
         if isinstance(item, int):
             return self[self._schema.fields[item].name]
@@ -162,7 +159,13 @@ class DataFrame(BaseDataFrame):
         return ref
 
     def _resolve(self, expr: Expression) -> Expression:
-        return analyze(expr, self._schema, self._plan_sets)
+        return analyze(expr, self._schema, self._plan_sets, self._column_positions())
+
+    def _column_positions(self) -> Optional[Dict[str, List[int]]]:
+        """The schema's ``column_positions``, built on first use; ``None`` for a frame without a schema."""
+        if self._positions is None and self._schema is not None:
+            self._positions = column_positions(self._schema)
+        return self._positions
 
     # --- projection -------------------------------------------------------------
     def select(self, *cols: Any) -> "DataFrame":
@@ -194,22 +197,57 @@ class DataFrame(BaseDataFrame):
             )
         return indices
 
-    def _project(self, items: List[Expression], names: Optional[List[Optional[str]]] = None) -> "DataFrame":
-        """Evaluate ``items`` per row into a new frame (``names`` overrides output names)."""
-        resolved = [self._resolve(item) for item in items]
-        if any(_aggregates_in(r) for r in resolved):
-            return self._aggregate([], [Column(item) for item in items])
+    def _copied_index(self, item: Union[Expression, int]) -> Optional[int]:
+        """The position of the column ``item`` copies as it is, or ``None`` when it takes the analyzer to tell."""
+        if isinstance(item, int):
+            return item
+        ref = item.child if isinstance(item, Alias) else item
+        if not isinstance(ref, AttributeReference):
+            return None
+        if ref.index is not None and ref.data_type is not None:
+            return ref.index  # already bound by the DataFrame layer
+        if ref.plan_id is not None or ref.name.startswith("`"):
+            return None
+        matches = (self._column_positions() or {}).get(ref.name, ())
+        return matches[0] if len(matches) == 1 else None
+
+    def _project(
+        self, items: List[Union[Expression, int]], names: Optional[List[Optional[str]]] = None
+    ) -> "DataFrame":
+        """Evaluate ``items`` per row into a new frame (``names`` overrides output names).
+
+        An ``int`` item is the column at that position, and needs its name in ``names``. Columns copied as they are,
+        most of a wide frame's on each ``withColumn``, are neither analyzed nor evaluated: only ``computed`` ones are.
+        """
+        copied = [self._copied_index(item) for item in items]
+        computed: List[Tuple[int, Expression]] = []
+        for position, item in enumerate(items):
+            if copied[position] is None:
+                expr = self._resolve(item)
+                copied[position] = _bound_index(expr)
+                if copied[position] is None:
+                    computed.append((position, expr))
+        if any(_aggregates_in(r) for _, r in computed):
+            exprs = [self._bound(item) if isinstance(item, int) else item for item in items]
+            return self._aggregate([], [Column(expr) for expr in exprs])
         names = names or [None] * len(items)
         ctx = EvalContext()
-        self._precompute_windows(resolved, ctx)
+        self._precompute_windows([r for _, r in computed], ctx)
 
-        generator_at = [i for i, r in enumerate(resolved) if _generator_of(r) is not None]
+        generator_at = [i for i, r in computed if _generator_of(r) is not None]
         if len(generator_at) > 1:
             raise AnalysisException("[UNSUPPORTED_GENERATOR.MULTI_GENERATOR] Only one generator allowed per select.")
 
         fields: List[StructField] = []
         plan_sets: List[frozenset] = []
-        for position, (item, expr) in enumerate(zip(items, resolved)):
+        by_position = dict(computed)
+        for position, item in enumerate(items):
+            name = names[position] or output_name(item)
+            if copied[position] is not None:
+                fields.append(_named_field(self._schema.fields[copied[position]], name))
+                plan_sets.append(_NO_PLANS if isinstance(item, Alias) else self._plan_sets[copied[position]])
+                continue
+            expr = by_position[position]
             if position in generator_at:
                 generator = _generator_of(expr)
                 generated_fields = generator.data_type.fields
@@ -222,27 +260,27 @@ class DataFrame(BaseDataFrame):
                     )
                 for field in generated_fields:
                     fields.append(StructField(alias or field.name, field.dataType, field.nullable))
-                    plan_sets.append(frozenset())
+                    plan_sets.append(_NO_PLANS)
                 continue
-            fields.append(StructField(names[position] or output_name(item), expr.data_type))
-            plan_sets.append(
-                self._plan_sets[expr.index]
-                if isinstance(expr, AttributeReference) and expr.index is not None
-                else frozenset()
-            )
+            fields.append(StructField(name, expr.data_type))
+            plan_sets.append(_NO_PLANS)
 
         out_rows: List[tuple] = []
+        project = row_projector(copied)
         for index, row in enumerate(self._rows):
             ctx.row_index = index
-            values: List[Any] = []
+            values = project(row)
             generated: List[tuple] = [()]
-            for position, expr in enumerate(resolved):
+            for position, expr in computed:
                 if position in generator_at:
                     generator = _generator_of(expr)
                     generated = explode_rows(eval_row(generator.children[0], row, ctx))
-                    values.append(_GENERATED)
+                    values[position] = _GENERATED
                 else:
-                    values.append(eval_row(expr, row, ctx))
+                    values[position] = eval_row(expr, row, ctx)
+            if not generator_at:
+                out_rows.append(tuple(values))
+                continue
             for produced in generated:
                 out: List[Any] = []
                 for value in values:
@@ -263,22 +301,19 @@ class DataFrame(BaseDataFrame):
         for name, col in replacements.items():
             if not isinstance(col, Column):
                 raise TypeError(f"[NOT_COLUMN] Argument `col` should be a Column, got {type(col).__name__}.")
-        if _uses_lateral_alias(replacements, {f.name.lower() for f in self._schema.fields}):
+        own_names = [f.name.lower() for f in self._schema.fields]
+        if len(replacements) > 1 and _uses_lateral_alias(replacements, set(own_names)):
             return self._replace_columns_lateral(replacements)
         lowered = {name.lower(): name for name in replacements}
-        items: List[Expression] = []
-        names: List[Optional[str]] = []
+        items: List[Union[Expression, int]] = list(range(len(own_names)))
+        names: List[Optional[str]] = self.columns
         used = set()
-        for index, field in enumerate(self._schema.fields):
-            key = field.name.lower()
+        for index, key in enumerate(own_names):
             if key in lowered:
                 name = lowered[key]
-                items.append(replacements[name]._expr)
-                names.append(name)
+                items[index] = replacements[name]._expr
+                names[index] = name
                 used.add(name)
-            else:
-                items.append(self._bound(index))
-                names.append(field.name)
         for name, col in replacements.items():
             if name not in used:
                 items.append(col._expr)
@@ -425,17 +460,18 @@ class DataFrame(BaseDataFrame):
                     f'with "{left.dataType.simpleString().upper()}".'
                 )
             fields.append(StructField(left.name, wider, left.nullable or right.nullable))
-        rows = [_cast_row(row, self._schema.fields, fields) for row in self._rows]
-        rows += [_cast_row(row, other._schema.fields, fields) for row in other._rows]
+        rows = _cast_rows(self._rows, self._schema.fields, fields)
+        rows += _cast_rows(other._rows, other._schema.fields, fields)
         return self._derive(rows, fields, [frozenset()] * len(fields))
 
     unionAll = union
 
     def unionByName(self, other: "DataFrame", allowMissingColumns: bool = False) -> "DataFrame":
         other_index = {f.name.lower(): i for i, f in enumerate(other._schema.fields)}
-        own_names = {f.name.lower() for f in self._schema.fields}
-        missing = [f.name for f in self._schema.fields if f.name.lower() not in other_index]
-        extra = [f for f in other._schema.fields if f.name.lower() not in own_names]
+        own_names = [f.name.lower() for f in self._schema.fields]
+        known = set(own_names)
+        missing = [f.name for f, key in zip(self._schema.fields, own_names) if key not in other_index]
+        extra = [f for f in other._schema.fields if f.name.lower() not in known]
         if (missing or extra) and not allowMissingColumns:
             name = (missing or [extra[0].name])[0]
             raise AnalysisException(
@@ -443,12 +479,9 @@ class DataFrame(BaseDataFrame):
                 f"cannot resolve column `{name}`."
             )
         null_field = StructField("", NullType())
-        right_fields = [
-            other._schema.fields[other_index[f.name.lower()]] if f.name.lower() in other_index else null_field
-            for f in self._schema.fields
-        ]
+        sources = [other_index.get(key) for key in [*own_names, *(f.name.lower() for f in extra)]]
         left_fields = list(self._schema.fields) + [null_field] * len(extra)
-        right_fields += list(extra)
+        right_fields = [null_field if i is None else other._schema.fields[i] for i in sources]
         names = self.columns + [f.name for f in extra]
         fields = []
         for name, left, right in zip(names, left_fields, right_fields):
@@ -459,13 +492,9 @@ class DataFrame(BaseDataFrame):
                     f"column `{name}`."
                 )
             fields.append(StructField(name, wider, True))
-        rows = [_cast_row(row + (None,) * len(extra), left_fields, fields) for row in self._rows]
-        for row in other._rows:
-            aligned = tuple(
-                row[other_index[f.name.lower()]] if f.name.lower() in other_index else None
-                for f in self._schema.fields
-            ) + tuple(row[other_index[f.name.lower()]] for f in extra)
-            rows.append(_cast_row(aligned, right_fields, fields))
+        rows = _cast_rows([row + (None,) * len(extra) for row in self._rows], left_fields, fields)
+        aligned = [tuple(None if i is None else row[i] for i in sources) for row in other._rows]
+        rows += _cast_rows(aligned, right_fields, fields)
         return self._derive(rows, fields, [frozenset()] * len(fields))
 
     # --- joins ----------------------------------------------------------------------------
@@ -500,13 +529,18 @@ class DataFrame(BaseDataFrame):
                 common = lc or lt
             key_types.append(common)
 
-        def join_key(row: tuple, idx: List[int], fields: List[StructField]) -> Optional[tuple]:
-            values = [cast_value(row[i], t, True, fields[i].dataType) for i, t in zip(idx, key_types)]
+        def key_casts(idx: List[int], fields: List[StructField]) -> List[Tuple[int, Any, Any]]:
+            """Each key column's position, type and the type it is compared as (``None``: its own)."""
+            return [(i, fields[i].dataType, None if fields[i].dataType == t else t) for i, t in zip(idx, key_types)]
+
+        def join_key(row: tuple, casts: List[Tuple[int, Any, Any]]) -> Optional[tuple]:
+            values = [row[i] if target is None else cast_value(row[i], target, True, own) for i, own, target in casts]
             return None if any(v is None for v in values) else group_key(values)
 
+        left_casts, right_casts = key_casts(left_idx, self._schema.fields), key_casts(right_idx, other._schema.fields)
         right_by_key: Dict[tuple, List[int]] = {}
         for position, row in enumerate(other._rows):
-            key = join_key(row, right_idx, other._schema.fields)
+            key = join_key(row, right_casts)
             if key is not None:
                 right_by_key.setdefault(key, []).append(position)
 
@@ -524,7 +558,7 @@ class DataFrame(BaseDataFrame):
             fields = key_fields + [self._schema.fields[i] for i in left_rest]
             rows = []
             for row in self._rows:
-                key = join_key(row, left_idx, self._schema.fields)
+                key = join_key(row, left_casts)
                 matched = key is not None and key in right_by_key
                 if matched == (join_type == "left_semi"):
                     rows.append(tuple(row[i] for i in left_idx) + tuple(row[i] for i in left_rest))
@@ -538,7 +572,7 @@ class DataFrame(BaseDataFrame):
         rows = []
         matched_right = set()
         for row in self._rows:
-            key = join_key(row, left_idx, self._schema.fields)
+            key = join_key(row, left_casts)
             matches = right_by_key.get(key, []) if key is not None else []
             for position in matches:
                 matched_right.add(position)
@@ -662,10 +696,11 @@ class DataFrame(BaseDataFrame):
 
         out_rows = []
         empty_row = (None,) * len(self._schema.fields)
+        agg_nodes = _aggregate_nodes(agg_resolved)
         for rows in groups.values():
             representative = rows[0] if rows else empty_row
             values = [eval_row(g, representative, ctx) for g in group_resolved]
-            values += _aggregate_values(agg_resolved, rows, representative, ctx)
+            values += _aggregate_values(agg_resolved, agg_nodes, rows, representative, ctx)
             out_rows.append(tuple(values))
         return self._derive(out_rows, fields, plan_sets)
 
@@ -701,12 +736,16 @@ class DataFrame(BaseDataFrame):
         plan_sets = self._group_plan_sets(group_resolved) + [frozenset()] * (len(fields) - len(group_resolved))
 
         out_rows = []
+        agg_nodes = _aggregate_nodes(agg_resolved)
         for by_value in groups.values():
             representative = next(iter(by_value.values()))[0]
             out = [eval_row(g, representative, ctx) for g in group_resolved]
             for value in values:
                 rows = by_value.get(group_key([value]), [])
-                out += _aggregate_values(agg_resolved, rows, rows[0], ctx) if rows else [None] * len(agg_resolved)
+                if rows:
+                    out += _aggregate_values(agg_resolved, agg_nodes, rows, rows[0], ctx)
+                else:
+                    out += [None] * len(agg_resolved)
             out_rows.append(tuple(out))
         return self._derive(out_rows, fields, plan_sets)
 
@@ -836,15 +875,54 @@ class _Generated:
 _GENERATED = _Generated()
 
 
+def _input_rows(data: Any, schema: Any) -> Tuple[List[tuple], Any]:
+    """``createDataFrame`` input as normalized row tuples plus their schema, inferred where it isn't given."""
+    rows, schema = tabular_input(
+        data, parse_ddl_schema(schema, pyspark_colons=True) if isinstance(schema, str) else schema
+    )
+    if isinstance(schema, DataType) and not isinstance(schema, StructType):
+        # A single type names one ``value`` column; each input item is that column's value.
+        rows, schema = [(value,) for value in rows], StructType([StructField("value", schema, True)])
+    if schema is not None and not isinstance(schema, StructType):
+        schema = infer_schema(rows, list(schema))
+    elif schema is None and rows:
+        schema = infer_schema(rows, None)
+    return (normalize_rows(rows, schema) if isinstance(schema, StructType) else rows), schema
+
+
+def _aggregate_nodes(agg_resolved: List[Expression]) -> List[FunctionCall]:
+    """The aggregate function calls within the aggregate expressions, in evaluation order."""
+    return [
+        node
+        for expr in agg_resolved
+        for node in find_nodes(expr, lambda n: isinstance(n, FunctionCall) and lookup(n.name).kind == "aggregate")
+    ]
+
+
 def _aggregate_values(
-    agg_resolved: List[Expression], rows: List[tuple], representative: tuple, ctx: EvalContext
+    agg_resolved: List[Expression],
+    agg_nodes: List[FunctionCall],
+    rows: List[tuple],
+    representative: tuple,
+    ctx: EvalContext,
 ) -> List[Any]:
     """The aggregate expressions' values over ``rows``; non-aggregate parts read ``representative``."""
-    for expr in agg_resolved:
-        for node in find_nodes(expr, lambda n: isinstance(n, FunctionCall) and lookup(n.name).kind == "aggregate"):
-            arg_rows = [tuple(eval_row(arg, row, ctx) for arg in node.children) for row in rows]
-            ctx.agg_values[id(node)] = lookup(node.name).aggregate(arg_rows, node)
+    for node in agg_nodes:
+        arg_rows = [tuple([eval_row(arg, row, ctx) for arg in node.children]) for row in rows]
+        ctx.agg_values[id(node)] = lookup(node.name).aggregate(arg_rows, node)
     return [eval_row(a, representative, ctx) for a in agg_resolved]
+
+
+def _bound_index(resolved: Expression) -> Optional[int]:
+    """The position of the column a resolved expression reads as it is, under an alias or not."""
+    ref = resolved.child if isinstance(resolved, Alias) else resolved
+    return ref.index if isinstance(ref, AttributeReference) else None
+
+
+def _named_field(field: StructField, name: str) -> StructField:
+    """A projected column's field: nullable and without metadata, reusing ``field`` when it already is that."""
+    unchanged = field.name == name and field.nullable and not field.metadata
+    return field if unchanged else StructField(name, field.dataType)
 
 
 def _aggregates_in(expr: Expression) -> bool:
@@ -877,11 +955,18 @@ def _uses_lateral_alias(replacements: Dict[str, Column], existing: set) -> bool:
     return False
 
 
-def _cast_row(row: tuple, source: Sequence[StructField], target: Sequence[StructField]) -> tuple:
-    return tuple(
-        value if s.dataType == t.dataType else cast_value(value, t.dataType, True, s.dataType)
-        for value, s, t in zip(row, source, target)
-    )
+def _cast_rows(rows: List[tuple], source: Sequence[StructField], target: Sequence[StructField]) -> List[tuple]:
+    """``rows`` with each cell cast from its ``source`` column's type to its ``target`` one's, where they differ."""
+    casts = [(i, s.dataType, t.dataType) for i, (s, t) in enumerate(zip(source, target)) if s.dataType != t.dataType]
+    if not casts:
+        return list(rows)
+    out = []
+    for row in rows:
+        values = list(row)
+        for index, own, wider in casts:
+            values[index] = cast_value(values[index], wider, True, own)
+        out.append(tuple(values))
+    return out
 
 
 def _using_index(df: DataFrame, key: str, side: str) -> int:
